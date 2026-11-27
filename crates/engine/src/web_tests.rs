@@ -103,3 +103,20 @@ fn imports_read_picked_files() {
         assert!(err.contains(".fla"), "an XFL folder can't come from a browser: {err}");
     });
 }
+
+#[test]
+fn a_device_fla_opens_as_unsaved_editable_artwork() {
+    let document = include_bytes!("../../xfl/tests/corpus/shapes/DOMDocument.xml");
+    let archive = crate::publish::zip(&[(PathBuf::from("DOMDocument.xml"), document.to_vec())]).unwrap();
+    let mut s = Session::default();
+    let imported = crate::open_fla_bytes(&mut s, "shapes.FLA", &archive).unwrap();
+    assert_eq!(s.path, None);
+    assert!(s.is_dirty());
+    assert!(s.recent.entries().is_empty());
+    assert_eq!((s.doc.stage.width, s.doc.stage.height), (320, 180));
+    assert!(s.timeline().layers.iter().flat_map(|layer| &layer.keyframes).any(|frame| !frame.elements.is_empty()));
+    assert!(imported["report"].as_str().is_some());
+    let before = s.info();
+    assert!(crate::open_fla_bytes(&mut s, "broken.fla", b"not an archive").is_err());
+    assert_eq!(s.info(), before);
+}

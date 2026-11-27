@@ -6,7 +6,7 @@ use anicraft_doc::{Document, MAX_STAGE_EDGE, Stage, sample};
 use anicraft_render::{View, render};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -208,24 +208,8 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             anicraft_xfl::import_path(&path)
         };
-        let (mut doc, report) = imported.map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?;
-        // Raw artwork arrives one shape per style: each keyframe's becomes one merged drawing,
-        // as it was in Animate (ADR 0042).
-        let merged = crate::merge::merge_document(&mut doc);
-        s.replace_document(doc, None);
-        // Open Recent reopens the Animate file (ADR 0059).
-        s.recent.add(&path);
-        let mut info = s.info();
-        info["imported"] = json!(path.display().to_string());
-        info["report"] = json!(report.summary());
-        info["skipped"] = json!(report.skipped);
-        info["kept"] = json!(report.kept);
-        info["runs"] = json!(report.runs);
-        info["missing_fonts"] = json!(report.missing_fonts);
-        // The sounds and videos that didn't come across, by name and why (ADR 0086).
-        info["named"] = json!(report.names);
-        info["merged_keyframes"] = json!(merged);
-        return Ok(info);
+        let (doc, report) = imported.map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?;
+        return Ok(replace_interchange_document(s, doc, report, Some(&path)));
     }
     let doc = format::load(&path)?;
     s.replace_document(doc, (!untitled).then(|| path.clone()));
@@ -235,6 +219,36 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         s.recent.add(&path);
     }
     Ok(s.info())
+}
+
+/// Opens a device FLA as unsaved work with no persistent source path.
+pub fn open_fla_bytes(s: &mut Session, name: &str, bytes: &[u8]) -> Result<Value> {
+    let (doc, report) = anicraft_xfl::import_fla(bytes).map_err(|e| EngineError::Format(format!("{name}: {e}")))?;
+    Ok(replace_interchange_document(s, doc, report, None))
+}
+
+fn replace_interchange_document(s: &mut Session, mut doc: Document, report: anicraft_xfl::Report, source: Option<&Path>) -> Value {
+    // Raw artwork arrives one shape per style: each keyframe becomes one merged drawing.
+    let merged = crate::merge::merge_document(&mut doc);
+    s.replace_document(doc, None);
+    if source.is_none() {
+        s.mark_unsaved();
+    }
+    let mut info = s.info();
+    if let Some(path) = source {
+        // Open Recent can read a source that has a path of its own.
+        s.recent.add(path);
+        info["imported"] = json!(path.display().to_string());
+    }
+    info["report"] = json!(report.summary());
+    info["skipped"] = json!(report.skipped);
+    info["kept"] = json!(report.kept);
+    info["runs"] = json!(report.runs);
+    info["missing_fonts"] = json!(report.missing_fonts);
+    // The sounds and videos that didn't come across, by name and why (ADR 0086).
+    info["named"] = json!(report.names);
+    info["merged_keyframes"] = json!(merged);
+    info
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
