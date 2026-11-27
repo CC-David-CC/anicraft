@@ -671,6 +671,34 @@ mod tests {
         assert_eq!(crate::menus::access_keys(&["Fichier", "Édition", "Ändern", "日本"]), vec![Some((0, 'F')), Some((1, 'D')), Some((1, 'N')), None]);
     }
 
+    #[test]
+    fn every_top_menu_fits_and_help_opens_on_a_narrow_screen() {
+        use egui::{Event, PointerButton};
+        let (_, mut app, ctx) = tree(|_, _| {});
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(336.0, 780.0));
+        let narrow = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        for _ in 0..3 {
+            frame(&ctx, &mut app, narrow());
+        }
+        let tops = app.menu_keys.top_ids();
+        assert_eq!(tops.len(), crate::menus::TOP_MENUS.len());
+        let help = *tops.last().expect("Help is a top menu");
+        for &id in tops {
+            let rect = ctx.read_response(id).expect("top menu was drawn").rect;
+            assert!(screen.contains_rect(rect), "top menu fits inside the viewport: {rect:?}");
+        }
+        let pos = ctx.read_response(help).expect("Help was drawn").rect.center();
+        frame(&ctx, &mut app, egui::RawInput { events: vec![Event::PointerMoved(pos)], ..narrow() });
+        for pressed in [true, false] {
+            let event = Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(&ctx, &mut app, egui::RawInput { events: vec![event], ..narrow() });
+        }
+        let out = frame(&ctx, &mut app, narrow());
+        assert!(egui::Popup::is_id_open(&ctx, help.with("popup")), "tapping Help opens it");
+        let tree = out.platform_output.accesskit_update.expect("accessibility tree");
+        assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Menu && n.label() == Some("Help")));
+    }
+
     /// #455: once a menu is open, pointing at another title opens that menu; leaving the bar
     /// keeps the open one, and with no menu open, pointing at a title opens nothing.
     #[test]

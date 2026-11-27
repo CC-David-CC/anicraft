@@ -19,7 +19,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
     let mut tops = Vec::with_capacity(TOP_MENUS.len());
     // Every title in the bar and where it is, for opening on hover (#455).
     let mut titles: Vec<(egui::Id, egui::Rect)> = Vec::with_capacity(TOP_MENUS.len() + 1);
-    egui::MenuBar::new().ui(ui, |ui| {
+    let draw_titles = |ui: &mut egui::Ui| {
         // Keep platform-specific spacing here if the menu row ever shares the title bar again.
         ui.add_space(platform::menu_inset());
         if platform::OS == Os::Mac {
@@ -61,7 +61,9 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
             tops.push(r.response.id);
             titles.push((r.response.id, r.response.rect));
         }
-    });
+    };
+    // Give each title its full label and start another row when the window is too narrow.
+    egui::MenuBar::new().ui(ui, |ui| ui.horizontal_wrapped(draw_titles));
     app.menu_keys.hover(&ctx, &titles);
     app.menu_keys.after(&ctx, tops);
 }
