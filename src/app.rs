@@ -382,6 +382,8 @@ impl PolyStarOptions {
 }
 
 pub struct App {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) account: Option<crate::web_account::AccountHost>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates: crate::updates::Updates,
     /// The live control port, with `--control` (ADR 0104).
@@ -826,6 +828,8 @@ impl App {
         // The editor draws as Animate does: merge drawing, until Object Drawing (J) is switched on.
         session.style.object_drawing = false;
         let mut app = App {
+            #[cfg(target_arch = "wasm32")]
+            account: None,
             #[cfg(not(target_arch = "wasm32"))]
             updates: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3514,6 +3518,10 @@ impl App {
     /// The single entry point for user-initiated commands: asks first when the engine says the
     /// command needs confirmation (ADR 0004), otherwise runs it.
     pub fn request(&mut self, id: &str, mut params: Value) {
+        #[cfg(target_arch = "wasm32")]
+        if self.account_file_action(id, &params) {
+            return;
+        }
         // A saved command from a file goes into the user's commands folder (ADR 0097).
         if id == "macro.import"
             && params.get("folder").is_none()
@@ -3548,6 +3556,10 @@ impl App {
     /// Runs a command and reports the outcome; routine destructive edits say how to undo. A
     /// command that brings a document (New, Open, a restored copy) runs in a new tab (ADR 0112).
     pub fn perform(&mut self, id: &str, params: Value) -> Option<Value> {
+        #[cfg(target_arch = "wasm32")]
+        if self.account_file_action(id, &params) {
+            return None;
+        }
         if crate::tabs::opens_document(id) {
             return crate::tabs::open(self, id, params);
         }
@@ -3814,6 +3826,11 @@ impl App {
     /// Invokes a command from a menu, shortcut, palette or context menu, asking for a path or
     /// name first when it needs one.
     pub fn invoke(&mut self, id: &'static str) {
+        #[cfg(target_arch = "wasm32")]
+        if matches!(id, "file.open" | "file.new" | "file.save" | "file.save_as" | "file.recovery_list")
+            && self.account_file_action(id, &json!({})) {
+            return;
+        }
         // Ctrl+X/C/V act on frames when the timeline was used last and has frames to act on
         // (Animate's Ctrl+Alt+X/C/V work anywhere).
         let id: &'static str = match id {
@@ -4340,7 +4357,7 @@ impl App {
         }
         if quit {
             // Goes through the close guard, so unsaved work is never lost.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.request_window_close(ctx);
         }
         if palette {
             self.palette = if self.palette.is_some() { None } else { Some(dialogs::Palette::default()) };
@@ -4469,8 +4486,8 @@ impl App {
                 }
                 "view.find_next" => crate::find_panel::step(self, true),
                 "view.find_prev" => crate::find_panel::step(self, false),
-                "view.close_document" => crate::tabs::close_active(self),
-                "view.close_all_documents" => crate::tabs::close_all(self),
+                "view.close_document" => self.request_document_close(false),
+                "view.close_all_documents" => self.request_document_close(true),
                 "view.next_document" => crate::tabs::step(self, true),
                 "view.prev_document" => crate::tabs::step(self, false),
                 "view.brush_smaller" => crate::brushtool::resize(self, false),
@@ -4871,6 +4888,40 @@ impl eframe::App for App {
 }
 
 impl App {
+    pub fn request_window_close(&mut self, ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        if self.account_file_action("host.close", &json!({})) {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    pub(crate) fn request_document_close(&mut self, all: bool) {
+        #[cfg(target_arch = "wasm32")]
+        if self.account_file_action("host.close", &json!({})) {
+            return;
+        }
+        if all {
+            crate::tabs::close_all(self);
+        } else {
+            crate::tabs::close_active(self);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn account_file_action(&mut self, id: &str, params: &Value) -> bool {
+        let Some(mut account) = self.account.take() else { return false };
+        let result = account.file_action(self, id, params);
+        self.account = Some(account);
+        match result {
+            Ok(handled) => handled,
+            Err(error) => {
+                self.status_err(error);
+                true
+            }
+        }
+    }
+
     /// The file dialog's answer, once given, runs its command (through `request`: it may ask first).
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_file_dialog(&mut self) {
@@ -4887,6 +4938,12 @@ impl App {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn unfinished_account_edit(&self) -> bool {
+        self.s.in_gesture() || self.drag != Drag::None || self.pen.is_some()
+            || self.text_edit.as_ref().is_some_and(|edit| edit.text != edit.original)
+    }
+
     /// A file dialog was asked for or is up: a close waits for its Save As (`tabs::tick`).
     pub(crate) fn file_dialog_open(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -4898,6 +4955,16 @@ impl App {
     /// One frame of the whole interface. Needs no window, so tests run it headless.
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_arch = "wasm32")]
+        if let Some(mut account) = self.account.take() {
+            account.poll(self);
+            let suspended = account.suspended();
+            self.account = Some(account);
+            if suspended {
+                ui.disable();
+                return;
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let safe = crate::updates::safe_to_install(self);
@@ -4981,19 +5048,31 @@ impl App {
             egui::Panel::bottom("status_bar").exact_size(28.0).frame(bar(T.chrome)).show(ui, |ui| panels::status_bar(self, ui));
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(T.pasteboard)).show(ui, |ui| crate::start::show(self, ui));
         } else {
-            self.workspace(ui);
+            #[cfg(target_arch = "wasm32")]
+            let hosted = self.account.is_some();
+            #[cfg(not(target_arch = "wasm32"))]
+            let hosted = false;
+            self.workspace(ui, hosted);
         }
         self.windows(&ctx);
     }
 
     /// The editor's panels (ADR 0075): the edit bar and status bar, then the tools, the docks
     /// and the stage.
-    fn workspace(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn workspace(&mut self, ui: &mut egui::Ui, hosted: bool) {
+        if hosted && ui.ctx().content_rect().width() < 560.0 {
+            crate::dock_ui::compact_workspace(self, ui);
+            return;
+        }
+        self.dock_view.compact_active = false;
+        self.dock_view.compact_panel = None;
         let bar = |fill| egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(8, 2));
         // The open documents' tabs, above the edit bar of the one shown (ADR 0112).
-        egui::Panel::top("document_tabs").exact_size(crate::tabs::BAR_HEIGHT).frame(egui::Frame::NONE.fill(T.chrome)).show(ui, |ui| crate::tabs::bar(self, ui));
-        // A tab opened here may last have been shown on a display with a different scale.
-        self.view.sync_display_scale(ui.ctx().pixels_per_point());
+        if !hosted {
+            egui::Panel::top("document_tabs").exact_size(crate::tabs::BAR_HEIGHT).frame(egui::Frame::NONE.fill(T.chrome)).show(ui, |ui| crate::tabs::bar(self, ui));
+            // A tab opened here may last have been shown on a display with a different scale.
+            self.view.sync_display_scale(ui.ctx().pixels_per_point());
+        }
         egui::Panel::top("edit_bar").exact_size(theme::TARGET + 8.0).frame(bar(T.panel)).show(ui, |ui| panels::edit_bar(self, ui));
         egui::Panel::bottom("status_bar").exact_size(28.0).frame(bar(T.chrome)).show(ui, |ui| panels::status_bar(self, ui));
         crate::dock_ui::workspace(self, ui);
@@ -5052,7 +5131,13 @@ impl App {
         // A changed arrangement of the panels, into the preferences (ADR 0075).
         crate::dock_ui::save_when_settled(self, &ctx);
         // After this frame's edits: start a recovery copy when one is due (off this thread).
-        autosave::tick(self, &ctx);
+        #[cfg(target_arch = "wasm32")]
+        let hosted = crate::web::account_mode();
+        #[cfg(not(target_arch = "wasm32"))]
+        let hosted = false;
+        if !hosted {
+            autosave::tick(self, &ctx);
+        }
         // The graphics driver's trouble: autosave at once, or close to open again (ADR 0092).
         #[cfg(not(target_arch = "wasm32"))]
         crate::gpu_watch::tick(self, &ctx);
@@ -5070,6 +5155,12 @@ impl App {
         // press whatever its clipboard holds.
         if std::mem::take(&mut self.copied) && !platform::WEB {
             ctx.copy_text(tr!("Copied from AniCraft").to_string());
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if let Some(mut account) = self.account.take() {
+            account.publish(self);
+            self.account = Some(account);
         }
 
         // An edit late in this frame (after the stage drew) must be shown without waiting for

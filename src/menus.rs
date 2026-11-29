@@ -603,10 +603,14 @@ fn registry_items(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &[CommandSp
             }
             // The open documents (ADR 0112): close the one shown, or all of them.
             if ui_item(ui, tr!("Close"), app.keymap.primary("view.close_document").unwrap_or(""), None) {
-                crate::tabs::close_active(app);
+                app.request_document_close(false);
             }
-            if ui_item(ui, tr!("Close All"), app.keymap.primary("view.close_all_documents").unwrap_or(""), None) {
-                crate::tabs::close_all(app);
+            #[cfg(target_arch = "wasm32")]
+            let hosted = app.account.is_some();
+            #[cfg(not(target_arch = "wasm32"))]
+            let hosted = false;
+            if !hosted && ui_item(ui, tr!("Close All"), app.keymap.primary("view.close_all_documents").unwrap_or(""), None) {
+                app.request_document_close(true);
             }
         }
     }

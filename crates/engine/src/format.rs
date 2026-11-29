@@ -310,6 +310,10 @@ pub fn load(path: &std::path::Path) -> Result<Document, EngineError> {
 
 pub fn save(doc: &Document, path: &std::path::Path) -> Result<(), EngineError> {
     let json = to_json(doc)?;
+    save_serialized(&json, path)
+}
+
+pub(crate) fn save_serialized(json: &str, path: &std::path::Path) -> Result<(), EngineError> {
     // Write next to the target, then rename: a crash mid-write never corrupts the old file.
     // The temp name is unguessable and created exclusively, so a planted file or symlink can't redirect the write.
     let tmp = path.with_extension(format!("anicraft.{}.tmp", crate::vfs::random_suffix()));
