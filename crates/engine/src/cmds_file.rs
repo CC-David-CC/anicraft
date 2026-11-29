@@ -7,7 +7,7 @@ use anicraft_doc::{Document, MAX_STAGE_EDGE, Stage, sample};
 use anicraft_render::{View, render};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -239,6 +239,52 @@ pub fn is_animate(path: &std::path::Path) -> bool {
     matches!(ext.as_deref(), Some("fla" | "xfl")) || (crate::vfs::is_dir(path) && crate::vfs::is_file(&path.join("DOMDocument.xml")))
 }
 
+// The XFL and legacy FLA importers expose the same report fields.
+type ImportedDoc = (Document, String, Value, Value, Value, Value, Value);
+
+fn import_fla(path: &Path, data: &[u8]) -> Result<ImportedDoc> {
+    if data.len() as u64 > anicraft_xfl::MAX_FLA_BYTES {
+        return Err(EngineError::Format(format!("{} is too large to open", path.display())));
+    }
+    // The Flash 8–CS4 era compound binary (ADR 0120).
+    if anicraft_fla::is_legacy(data) {
+        anicraft_fla::import(data)
+            .map(|(d, r)| (d, r.summary(), json!(r.skipped), json!(r.kept), json!(r.runs), json!(r.missing_fonts), json!(r.names)))
+            .map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))
+    } else {
+        anicraft_xfl::import_fla(data)
+            .map(|(d, r)| (d, r.summary(), json!(r.skipped), json!(r.kept), json!(r.runs), json!(r.missing_fonts), json!(r.names)))
+            .map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))
+    }
+}
+
+/// Opens a device FLA as untitled editable work with no reusable source path.
+pub fn open_fla_bytes(s: &mut Session, name: &str, data: &[u8]) -> Result<Value> {
+    Ok(adopt_interchange(s, import_fla(Path::new(name), data)?, None))
+}
+
+fn adopt_interchange(s: &mut Session, (mut doc, summary, skipped, kept, runs, missing_fonts, named): ImportedDoc, source: Option<&Path>) -> Value {
+    // Raw artwork arrives one shape per style: each keyframe becomes one merged drawing (ADR 0042).
+    let merged = crate::merge::merge_document(&mut doc);
+    s.replace_document(doc, None);
+    if let Some(path) = source {
+        s.imported = Some(Import::of(path));
+        // Open Recent reopens the original source if it has a persistent path (ADR 0059).
+        s.recent.add(path);
+    } else {
+        s.mark_unsaved();
+    }
+    let mut info = s.info();
+    info["report"] = json!(summary);
+    info["skipped"] = skipped;
+    info["kept"] = kept;
+    info["runs"] = runs;
+    info["missing_fonts"] = missing_fonts;
+    info["named"] = named;
+    info["merged_keyframes"] = json!(merged);
+    info
+}
+
 pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = PathBuf::from(str_req(p, "path")?);
     let unsaved = opt_bool(p, "unsaved")?.unwrap_or(false);
@@ -248,25 +294,13 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         // .anicraft name and never writes over the Animate file. It is still called by the
         // Animate file's name, and Save suggests one beside it (ADR 0009).
         let fla = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("fla")) && crate::vfs::is_file(&path);
-        // (document, report JSON fields) — the XFL and legacy-FLA importers share the
-        // report's shape, so the open path surfaces both alike.
-        type ImportedDoc = (anicraft_doc::Document, String, serde_json::Value, serde_json::Value, serde_json::Value, serde_json::Value, serde_json::Value);
-        let imported: Result<ImportedDoc> = if fla {
-            // Through `vfs`, so an archive the browser handed over opens too (ADR 0036). The
-            // size is checked before reading, and the read stops past the limit, so a file
-            // that grows in between is refused too.
+        let imported = if fla {
+            // Read through the browser's virtual files, checking the size before and after reading.
             let max = anicraft_xfl::MAX_FLA_BYTES;
-            let data = if crate::vfs::len(&path)? > max { None } else { Some(crate::vfs::read_bounded(&path, max)?).filter(|d| d.len() as u64 <= max) };
-            match data {
-                None => Err(EngineError::Format(format!("{} is too large to open", path.display()))),
-                // The Flash 8–CS4 era compound binary (ADR 0120).
-                Some(data) if anicraft_fla::is_legacy(&data) => anicraft_fla::import(&data)
-                    .map(|(d, r)| (d, r.summary(), json!(r.skipped), json!(r.kept), json!(r.runs), json!(r.missing_fonts), json!(r.names)))
-                    .map_err(|e| EngineError::Format(format!("{}: {e}", path.display()))),
-                Some(data) => anicraft_xfl::import_fla(&data)
-                    .map(|(d, r)| (d, r.summary(), json!(r.skipped), json!(r.kept), json!(r.runs), json!(r.missing_fonts), json!(r.names)))
-                    .map_err(|e| EngineError::Format(format!("{}: {e}", path.display()))),
+            if crate::vfs::len(&path)? > max {
+                return Err(EngineError::Format(format!("{} is too large to open", path.display())));
             }
+            import_fla(&path, &crate::vfs::read_bounded(&path, max)?)
         } else if crate::vfs::in_memory() {
             Err(EngineError::Param("an XFL document is a folder, which a web browser can't hand over: open the .fla instead".into()))
         } else {
@@ -276,25 +310,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|(d, r)| (d, r.summary(), json!(r.skipped), json!(r.kept), json!(r.runs), json!(r.missing_fonts), json!(r.names)))
                 .map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))
         };
-        let (mut doc, summary, skipped, kept, runs, missing_fonts, named) = imported?;
-        // Raw artwork arrives one shape per style: each keyframe's becomes one merged drawing,
-        // as it was in Animate (ADR 0042).
-        let merged = crate::merge::merge_document(&mut doc);
-        s.replace_document(doc, None);
-        s.imported = Some(Import::of(&path));
-        // Open Recent reopens the Animate file (ADR 0059).
-        s.recent.add(&path);
-        // `imported` and `save_as` come with the session's info.
-        let mut info = s.info();
-        info["report"] = json!(summary);
-        info["skipped"] = skipped;
-        info["kept"] = kept;
-        info["runs"] = runs;
-        info["missing_fonts"] = missing_fonts;
-        // The sounds and videos that didn't come across, by name and why (ADR 0086).
-        info["named"] = named;
-        info["merged_keyframes"] = json!(merged);
-        return Ok(info);
+        return Ok(adopt_interchange(s, imported?, Some(&path)));
     }
     let doc = format::load(&path)?;
     s.replace_document(doc, (!untitled).then(|| path.clone()));

@@ -136,3 +136,19 @@ fn a_picked_fla_is_read_within_the_limit_and_routed_by_its_bytes() {
         }
     });
 }
+#[test]
+fn device_fla_opens_as_unsaved_editable_artwork() {
+    let xfl = include_bytes!("../../xfl/tests/corpus/shapes/DOMDocument.xml");
+    let archive = crate::publish::zip(&[(PathBuf::from("DOMDocument.xml"), xfl.to_vec())]).unwrap();
+    let mut session = Session::default();
+    let opened = crate::open_fla_bytes(&mut session, "shapes.FLA", &archive).unwrap();
+
+    assert!(session.is_dirty());
+    assert!(session.path.is_none() && session.imported.is_none() && session.recent.entries().is_empty());
+    assert!(session.timeline().layers.iter().flat_map(|layer| &layer.keyframes).any(|frame| !frame.elements.is_empty()));
+    assert!(opened["report"].as_str().is_some());
+
+    let before = session.info();
+    assert!(crate::open_fla_bytes(&mut session, "broken.fla", b"not an archive").is_err());
+    assert_eq!(session.info(), before);
+}

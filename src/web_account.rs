@@ -153,10 +153,17 @@ fn nullable(packet: &JsValue, name: &str, limit: usize) -> Result<Option<String>
 }
 
 fn valid_path(path: &str) -> bool {
+    clean_path(path) && has_extension(path, "anicraft")
+}
+
+fn clean_path(path: &str) -> bool {
     path.len() <= 2048
-        && path.get(path.len().saturating_sub(".anicraft".len())..).is_some_and(|extension| extension.eq_ignore_ascii_case(".anicraft"))
         && !path.chars().any(|ch| ch.is_control() || ch == '\\')
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+fn has_extension(path: &str, extension: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(extension))
 }
 
 fn request(packet: &JsValue) -> Result<Value, String> {
@@ -418,24 +425,32 @@ impl AccountHost {
         let import = nullable(packet, "importName", 255)?;
         let recover = get(packet, "recover").as_bool().ok_or(tr!("Invalid AniCraft recovery request."))?;
         if path.as_deref().is_some_and(|path| !valid_path(path))
-            || import.as_deref().is_some_and(|name| !valid_path(name) || name.contains('/'))
+            || import.as_deref().is_some_and(|name| !clean_path(name) || name.contains('/'))
             || (import.is_some() && (path.is_some() || recover))
         {
             return Err(tr!("Invalid AniCraft opening path.").into());
+        }
+        if import.as_deref().is_some_and(|name| !has_extension(name, "anicraft") && !has_extension(name, "fla")) {
+            return Err(tr!("Open an AniCraft project or a packaged .fla. For an XFL folder, zip the folder and give the archive a .fla extension.").into());
         }
         if let Some(bytes) = bytes(packet)? {
             if settings.is_some() || (path.is_none() && !recover && import.is_none()) {
                 return Err(tr!("Invalid AniCraft project open.").into());
             }
-            let text = std::str::from_utf8(&bytes).map_err(|_| tr!("Invalid AniCraft project encoding."))?;
-            let doc = format::from_json(text).map_err(|error| error.to_string())?;
-            app.s.replace_document(doc, path.map(PathBuf::from));
-            if recover || import.is_some() {
-                app.s.mark_unsaved();
-            } else if let Some(path) = app.s.path.as_deref() {
-                app.s.recent.add(path);
-            }
-            app.announce("file.open", &json!({}), 0);
+            let opened = if let Some(name) = import.as_deref().filter(|name| has_extension(name, "fla")) {
+                anicraft_engine::open_fla_bytes(&mut app.s, name, &bytes).map_err(|error| error.to_string())?
+            } else {
+                let text = std::str::from_utf8(&bytes).map_err(|_| tr!("Invalid AniCraft project encoding."))?;
+                let doc = format::from_json(text).map_err(|error| error.to_string())?;
+                app.s.replace_document(doc, path.map(PathBuf::from));
+                if recover || import.is_some() {
+                    app.s.mark_unsaved();
+                } else if let Some(path) = app.s.path.as_deref() {
+                    app.s.recent.add(path);
+                }
+                json!({})
+            };
+            app.announce("file.open", &opened, 0);
         } else {
             if path.is_some() || import.is_some() || recover {
                 return Err(tr!("The AniCraft project data is missing.").into());
