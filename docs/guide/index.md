@@ -57,9 +57,7 @@ have. On macOS, **Ctrl** in this guide means **⌘** (Command) and **Alt** means
 The guide comes with AniCraft: **Help › User Guide** opens it in your web browser, and it works
 without an internet connection. Search it from the field at the top of every page, or press
 **F1** in AniCraft to open it at the section for what you are working on; see
-[Using this guide](using-this-guide.md). You can also read it on
-[GitHub](https://github.com/storytold/AniCraft). Found a mistake or something missing? Please
-[open an issue](https://github.com/storytold/AniCraft/issues).
+[Using this guide](using-this-guide.md).
 
 AniCraft is not affiliated with or endorsed by Adobe. Adobe and Animate are trademarks of Adobe;
 they are named here only to describe what AniCraft can work with.

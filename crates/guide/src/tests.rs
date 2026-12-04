@@ -28,6 +28,18 @@ fn the_guide_has_no_broken_links_and_every_page_is_reachable() {
 }
 
 #[test]
+fn the_guide_serves_both_technical_references_without_project_links() {
+    let files = site();
+    for (name, body) in REFERENCES {
+        assert!(files.iter().any(|file| file.path == *name && file.bytes == *body));
+    }
+    for file in files.iter().filter(|file| file.path.ends_with(".html")) {
+        let html = String::from_utf8_lossy(&file.bytes);
+        assert!(!html.contains("href=\"https://github.com/storytold/"), "{}", file.path);
+    }
+}
+
+#[test]
 fn every_chapter_and_picture_in_docs_guide_is_in_the_book() {
     let mut md = Vec::new();
     files(&guide_dir(), ".md", "", &mut md);

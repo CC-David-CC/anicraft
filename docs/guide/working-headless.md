@@ -12,9 +12,7 @@ On macOS, press ⌘ where this guide says Ctrl, and ⌥ where it says Alt.
 
 * **Windows**: `anicraft-cli.exe` sits next to `anicraft.exe` in the install folder. It isn't
   added to your `PATH`, so call it by its full path or add the folder yourself.
-* **macOS**: it is inside the app at `AniCraft.app/Contents/MacOS/anicraft-cli`, and also a
-  separate download, `anicraft-cli-<version>-macos-universal.zip`, on the
-  [releases page](https://github.com/storytold/AniCraft/releases).
+* **macOS**: the app includes the tool at `AniCraft.app/Contents/MacOS/anicraft-cli`.
 * **Linux**: the deb and rpm packages install it as `/usr/bin/anicraft-cli`; the tarball has it
   next to `anicraft`.
 
@@ -301,7 +299,7 @@ tools then act on the document in front of you: each edit shows at once and undo
 * Without `--control` nothing listens: remote control is off unless you start AniCraft this way.
 
 The full details are in
-[the MCP notes on GitHub](https://github.com/storytold/AniCraft/blob/main/docs/mcp.md).
+[the bundled MCP reference](reference/mcp.txt).
 
 ## This guide as a web page
 

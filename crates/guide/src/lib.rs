@@ -67,6 +67,12 @@ pub const PAGES: &[Page] = &[
     page!("reference/shortcuts.md"),
 ];
 
+/// Technical references distributed with the guide in their original text form.
+const REFERENCES: &[(&str, &[u8])] = &[
+    ("reference/plugin-api.txt", include_bytes!("../../../docs/plugins.md")),
+    ("reference/mcp.txt", include_bytes!("../../../docs/mcp.md")),
+];
+
 /// The book's pictures (screenshots from `scripts/guide-shots.sh`), by their path in the book.
 pub const IMAGES: &[(&str, &[u8])] = &[
     image!("images/workspace.png"),
@@ -340,7 +346,7 @@ pub fn site() -> Vec<SiteFile> {
     out.push(SiteFile { path: SEARCH_SCRIPT.to_string(), bytes: SEARCH_JS.as_bytes().to_vec() });
     out.push(SiteFile { path: SEARCH_INDEX.to_string(), bytes: search::index_js(PAGES).into_bytes() });
     out.push(SiteFile { path: STYLESHEET.to_string(), bytes: STYLE.as_bytes().to_vec() });
-    out.extend(IMAGES.iter().map(|(path, bytes)| SiteFile { path: (*path).to_string(), bytes: bytes.to_vec() }));
+    out.extend(IMAGES.iter().chain(REFERENCES).map(|(path, bytes)| SiteFile { path: (*path).to_string(), bytes: bytes.to_vec() }));
     out
 }
 
@@ -432,6 +438,9 @@ pub fn check(pages: &[Page], images: &[&str]) -> Vec<String> {
                 problems.push(format!("{file}: link {url} leaves the book"));
                 continue;
             };
+            if anchor.is_none() && REFERENCES.iter().any(|(path, _)| *path == target) {
+                continue;
+            }
             match scans.get(target.as_str()) {
                 Some(t) => {
                     if let Some(a) = anchor

@@ -344,8 +344,7 @@ still in English for now.
 
 Today AniCraft's interface is in English only. Translations come from the Craft family's shared
 translation catalogues, which don't have an AniCraft catalogue yet; Preferences says so when your
-build has no other languages. If you would like to translate AniCraft, open an issue on
-[GitHub](https://github.com/storytold/AniCraft/issues).
+build has no other languages.
 
 To start in a language for one run, without saving it, use `anicraft --lang <code>` (for example
 `--lang de`), or `--lang auto` for the system language.

@@ -141,9 +141,7 @@ and dragging an edge bends it. Points snap to points, lines and fill edges withi
 Press **J** for Object Drawing to draw shapes that stay separate. Scripts and the command line
 draw objects unless told otherwise.
 
-This behaviour was rebuilt to match Animate closely, and the remaining differences are tracked in
-issue 42 on [GitHub issues](https://github.com/storytold/AniCraft/issues). One known gap:
-variable-width strokes don't take part in merging yet.
+Variable-width strokes do not take part in merging yet.
 
 ### Classic, motion and shape tweens
 
@@ -204,6 +202,3 @@ Besides the tools and keys above, these are still to come:
 * full screen and zoom in Test Movie;
 * shared libraries;
 * SWF, AIR and other runtime targets.
-
-The project's roadmap on GitHub keeps an honest, up-to-date list. If something you rely on is
-missing, tell us on [GitHub issues](https://github.com/storytold/AniCraft/issues).

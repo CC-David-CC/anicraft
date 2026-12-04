@@ -8,9 +8,7 @@ guide says plainly where something isn't there yet.
 
 ## Install AniCraft
 
-Download AniCraft from the
-[releases page on GitHub](https://github.com/storytold/AniCraft/releases). Each release
-lists every build, with a `SHA256SUMS.txt` file so you can check what you downloaded.
+In WebOS, open AniCraft from the Apps menu. For a desktop installation, choose the package for your system and verify it against the release’s `SHA256SUMS.txt`.
 
 | System | What to download | How to install |
 |---|---|---|

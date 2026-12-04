@@ -195,22 +195,19 @@ downloads frame by frame, and your browser may ask once to allow several downloa
 
 ## Reporting a bug
 
-Please report problems on [GitHub issues](https://github.com/storytold/AniCraft/issues). A good
-report has:
+When recording a problem, include these details.
 
 * the version (**Help › About AniCraft**, or `anicraft-cli --version`) and your system;
 * what you did, step by step, what you expected and what happened instead;
 * a screenshot, and the document if you can share it (for Animate files, the import report too).
 
-Search the existing issues first: someone may have found a workaround. On the desktop, **Help ›
-Check for Updates…** tells you whether a newer version is out.
+On the desktop, **Help › Check for Updates…** shows the installed version and checks for a newer release.
 
 ## FAQ
 
 ### Is AniCraft free?
 
-Yes. AniCraft is free and open source, for any use, including commercial work. Downloads are on
-the [releases page](https://github.com/storytold/AniCraft/releases).
+Yes. AniCraft is free and open source, including for commercial work.
 
 ### What is the licence?
 

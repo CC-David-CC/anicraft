@@ -503,8 +503,21 @@ pub fn discard(id: &str) {
     storage_remove(&doc_key(id));
 }
 
-/// Opens a page served beside the editor (the user guide) in a new tab.
+/// Opens the bundled user guide inside its WebOS window or in a standalone browser tab.
 pub fn open_page(url: &str) -> Result<(), String> {
     let window = web_sys::window().ok_or_else(|| tr!("this page has no window").to_string())?;
+    let hosted = window.location().href().ok().and_then(|href| web_sys::Url::new(&href).ok())
+        .and_then(|address| address.search_params().get("host")).as_deref() == Some("webos-account");
+    if hosted {
+        let unavailable = || tr!("the browser didn't open {url}", url = url).to_string();
+        let document = window.document().ok_or_else(unavailable)?;
+        let dialog = document.get_element_by_id("anicraft_guide").and_then(|el| el.dyn_into::<web_sys::HtmlDialogElement>().ok()).ok_or_else(unavailable)?;
+        let page = document.get_element_by_id("anicraft_guide_page").ok_or_else(unavailable)?;
+        page.set_attribute("src", url).map_err(|_| unavailable())?;
+        if !dialog.open() {
+            dialog.show_modal().map_err(|_| unavailable())?;
+        }
+        return Ok(());
+    }
     window.open_with_url_and_target(url, "_blank").map(|_| ()).map_err(|_| tr!("the browser didn't open {url}", url = url).to_string())
 }
