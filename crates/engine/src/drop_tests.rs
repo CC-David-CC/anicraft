@@ -117,7 +117,7 @@ fn media_dropped_on_the_library_go_into_the_folder_under_the_pointer() {
     // The same image again: numbered, not refused.
     run(&mut s, "file.drop", json!({"path": png.clone(), "to": "library", "folder": folder}));
     let names: Vec<String> = s.doc.folder_contents(anicraft_doc::FolderId(folder)).into_iter().filter_map(|e| s.doc.entry_name(e).map(str::to_string)).collect();
-    assert!(names.contains("photo.png") && names.contains("photo.png 2"), "{names:?}");
+    assert!(names.iter().any(|name| name == "photo.png") && names.iter().any(|name| name == "photo.png 2"), "{names:?}");
     // At the top level without a folder.
     run(&mut s, "file.drop", json!({"path": png, "to": "library"}));
     assert_eq!(s.doc.bitmaps.len(), 3);
