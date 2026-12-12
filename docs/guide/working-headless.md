@@ -47,7 +47,7 @@ These rules hold everywhere:
 ### RFC-0018
 
 The command-line tool follows
-[RFC-0018, command-line conventions](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md).
+RFC-0018, command-line conventions.
 Its help is the reference for every flag, as the rule asks; this page is the guide. What it
 does not meet yet:
 

@@ -157,7 +157,7 @@ Press **J** for Object Drawing to draw shapes that stay separate. Scripts and th
 draw objects unless told otherwise.
 
 This behaviour was rebuilt to match Animate closely, and the remaining differences are tracked in
-issue 42 on [GitHub issues](https://github.com/storytold/AniCraft/issues). Variable-width
+AniCraft issue 42. Variable-width
 strokes merge too: a piece cut from one keeps the widths it had there.
 
 ### Classic, motion and shape tweens

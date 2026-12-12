@@ -12,7 +12,9 @@
 //! [`MAX_FACE_BYTES`] each are kept, and each character is looked up once.
 
 use crate::app::App;
-use crate::theme::{Type, UserFont};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+use crate::theme::Type;
+use crate::theme::UserFont;
 use std::collections::BTreeSet;
 
 /// Most fallback faces kept (a CJK face is 10 to 30 MB in memory).

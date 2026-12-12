@@ -1,3 +1,6 @@
+// The native GPU renderer's parallel iterator checks the nested image cache for Sync.
+#![recursion_limit = "256"]
+
 //! AniCraft GPU stage renderer (layer L3, beside the engine; ADR 0019, ADR 0029, ADR 0032).
 //!
 //! Draws the same scene as the CPU oracle (`anicraft-render`) with wgpu compute: the oracle
