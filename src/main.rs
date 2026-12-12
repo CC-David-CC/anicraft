@@ -9,6 +9,8 @@
 //!
 //! Built for `wasm32-unknown-unknown` the same program is the web editor (`src/web.rs`,
 //! ADR 0036, docs/web.md).
+// The native GPU callback checks the renderer and its nested image types for Sync.
+#![cfg_attr(not(target_arch = "wasm32"), recursion_limit = "256")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // Release builds are Windows GUI programs, so no console window opens beside the app (the
 // packaging checks the PE subsystem, ADR 0026). Debug builds keep the console for logs; the

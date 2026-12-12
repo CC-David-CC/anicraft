@@ -485,7 +485,7 @@ mod tests {
         let mut missing: Vec<String> = Vec::new();
         for c in anicraft_engine::commands() {
             let ns = c.id.split('.').next().unwrap_or("");
-            if !COMMAND_TOPICS.iter().any(|(p, _)| *p == format!("{ns}.")) && !missing.contains(&ns.to_string()) {
+            if !COMMAND_TOPICS.iter().any(|(p, _)| *p == format!("{ns}.")) && !missing.iter().any(|name| name == ns) {
                 missing.push(ns.to_string());
             }
         }
