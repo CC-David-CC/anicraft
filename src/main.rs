@@ -126,6 +126,8 @@ mod timeline;
 mod trace_dialog;
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(target_arch = "wasm32")]
+mod web_account;
 mod widthtool;
 mod windows;
 mod xform;

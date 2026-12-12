@@ -16,11 +16,27 @@
         position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
         padding: 2em; text-align: center; color: #b0b0b8; font: 15px/1.5 system-ui, sans-serif;
       }
+      #anicraft_guide { box-sizing: border-box; width: min(58rem, 96vw); height: 92vh; max-width: 96vw; max-height: 96vh; padding: 0; border: 1px solid #55545d; background: #202025; color: #f6f5fa; font: 1rem system-ui, sans-serif; }
+      #anicraft_guide[open] { display: flex; flex-direction: column; }
+      #anicraft_guide::backdrop { background: rgb(0 0 0 / 55%); }
+      #anicraft_guide header { display: flex; align-items: center; gap: 1rem; padding: .5rem .8rem; }
+      #anicraft_guide strong { flex: 1; }
+      #anicraft_guide a { color: #cbd9ff; }
+      #anicraft_guide button { min-height: 2.25rem; padding-inline: .8rem; }
+      #anicraft_guide iframe { flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
     </style>
   </head>
   <body>
     <canvas id="anicraft_canvas"></canvas>
     <div id="anicraft_loading">Loading AniCraft…</div>
+    <dialog id="anicraft_guide" aria-labelledby="anicraft_guide_title">
+      <header>
+        <strong id="anicraft_guide_title">AniCraft user guide</strong>
+        <a href="guide/index.html" target="anicraft_guide_content">Contents</a>
+        <form method="dialog"><button autofocus>Close</button></form>
+      </header>
+      <iframe id="anicraft_guide_page" name="anicraft_guide_content" title="AniCraft guide chapter"></iframe>
+    </dialog>
     <noscript>AniCraft needs JavaScript and WebAssembly.</noscript>
     <script type="module">
       import init from "./anicraft.js";

@@ -227,6 +227,3 @@ Besides the tools and keys above, these are still to come:
 * full screen and zoom in Test Movie;
 * shared libraries;
 * SWF, AIR and other runtime targets.
-
-The project's roadmap on GitHub keeps an honest, up-to-date list. If something you rely on is
-missing, tell us on [GitHub issues](https://github.com/storytold/AniCraft/issues).
