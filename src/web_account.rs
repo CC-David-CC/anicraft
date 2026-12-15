@@ -39,11 +39,11 @@ impl AccountChannel {
             .filter(|value| {
                 !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
             })
-            .ok_or(tr!("AniCraft needs a valid account profile."))?;
+            .ok_or(tr!("AniCraft needs a valid WebOS profile."))?;
         let parent = browser.parent().ok().flatten().ok_or(tr!("No parent desktop."))?;
         let origin = address.origin();
         if Object::is(browser.as_ref(), parent.as_ref()) || parent.location().origin().ok().as_ref() != Some(&origin) {
-            return Err(tr!("AniCraft needs a same-origin WebOS account window.").into());
+            return Err(tr!("AniCraft needs a same-origin WebOS window.").into());
         }
         let mut entropy = [0u8; 16];
         browser
@@ -89,7 +89,7 @@ impl AccountChannel {
 
     pub fn send(&self, kind: &str, metadata: Value, bytes: Option<&[u8]>) -> Result<(), String> {
         if bytes.is_some_and(|bytes| bytes.len() > MAX_BYTES) {
-            return Err(tr!("The AniCraft project exceeds the account editor's size limit.").into());
+            return Err(tr!("The AniCraft project exceeds the editor's size limit.").into());
         }
         let packet = JSON::parse(&metadata.to_string()).map_err(|_| tr!("Could not encode the desktop message."))?;
         set(&packet, "type", format!("{PREFIX}{kind}"))?;
@@ -324,7 +324,7 @@ impl AccountHost {
                 return Ok(true);
             }
             "file.recovery_list" | "file.recover" | "file.discard_recovery" => {
-                app.status_ok(tr!("WebOS offers this account’s browser drafts in the desktop."));
+                app.status_ok(tr!("Browser draft recovery is managed by the WebOS desktop."));
                 return Ok(true);
             }
             "file.new" | "file.new_sample" | "file.new_from_template" => {
@@ -339,7 +339,7 @@ impl AccountHost {
                     .as_str()
                     .or_else(|| entry.and_then(|entry| entry.path.to_str()))
                     .filter(|path| valid_path(path))
-                    .ok_or(tr!("The recent account file is unavailable."))?;
+                    .ok_or(tr!("The recent file is unavailable."))?;
                 json!({"operation":"open","path":path})
             }
             "file.save" | "file.save_as" => {
@@ -492,14 +492,14 @@ impl AccountHost {
         let outcome = string(packet, "outcome", 16);
         let adopted = match outcome.as_deref() {
             Some("unknown") => {
-                app.status_err(tr!("The account save has not been confirmed."));
+                app.status_err(tr!("Save not confirmed. Keep this project open."));
                 return Ok(());
             }
             Some("written" | "failed") => {
                 let Some(pending) = self.pending.take() else { return Ok(()) };
                 if outcome.as_deref() == Some("written") {
                     app.s.confirm_save(pending.prepared).map_err(|error| error.to_string())?;
-                    app.status_ok(tr!("Saved to account"));
+                    app.status_ok(tr!("Project saved"));
                     true
                 } else {
                     if let Some(message) = string(packet, "message", 512) {
@@ -537,7 +537,7 @@ impl AccountHost {
                         return self.send_save(reply, result, pending, &bytes);
                     }
                     result["outcome"] = json!("failed");
-                    result["message"] = json!("The AniCraft project exceeds the account editor's size limit.");
+                    result["message"] = json!(tr!("The AniCraft project exceeds the editor's size limit."));
                 }
                 Err(error) => {
                     result["outcome"] = json!("failed");
