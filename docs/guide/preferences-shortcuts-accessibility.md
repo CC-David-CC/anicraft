@@ -167,7 +167,7 @@ AniCraft starts**.
 Every menu command, every tool and the view keys (zoom, onion skin, panel focus and so on) can
 have shortcuts. The full list of defaults is in [the shortcut reference](reference/shortcuts.md).
 
-Open the editor with **Help › Keyboard Shortcuts** (**Ctrl+Alt+Shift+K**). Actions are grouped by menu, then
+Open the editor with **Edit › Keyboard Shortcuts** (**Ctrl+Alt+Shift+K**). Actions are grouped by menu, then
 **Tools**, **View** and **Other**. Type in **Filter by name or key…** to find an action by its
 name or by the key it uses: typing `F6` shows what F6 does.
 
@@ -348,9 +348,10 @@ command line and assistant tools described in [Working headless](working-headles
 behave the same everywhere. Error messages, import reports and the text of confirmations are
 still in English for now.
 
-Today AniCraft's interface is in English only. Translations come from the Craft family's shared
-translation catalogues, which don't have an AniCraft catalogue yet; Preferences says so when your
-build has no other languages.
+Release builds include Slovak (Slovenčina) and Brazilian Portuguese (Português (Brasil))
+alongside English, from the Craft family's shared translation catalogues. A build made without
+those catalogues has English only, and Preferences says so when your build has no other
+languages.
 
 To start in a language for one run, without saving it, use `anicraft --lang <code>` (for example
 `--lang de`), or `--lang auto` for the system language.

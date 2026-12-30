@@ -91,6 +91,27 @@ impl StageRenderer {
     ];
 }
 
+/// What a frame's picture sits on (#984). Only how the picture is shown: never the artwork or
+/// an export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThumbnailBackground {
+    /// The document's Stage colour.
+    #[default]
+    Stage,
+    Light,
+    Dark,
+    Checkerboard,
+}
+
+impl ThumbnailBackground {
+    pub const ALL: [(ThumbnailBackground, &'static str); 4] =
+        [(ThumbnailBackground::Stage, tr_noop!("Stage")), (ThumbnailBackground::Light, tr_noop!("Light")), (ThumbnailBackground::Dark, tr_noop!("Dark")), (ThumbnailBackground::Checkerboard, tr_noop!("Checkerboard"))];
+}
+
+fn lenient_thumbnail_background<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ThumbnailBackground, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
 /// Saved theme settings held aside while `--theme` overrides them for this run only.
 #[derive(Clone, Debug, PartialEq)]
 struct PersistedTheme {
@@ -156,9 +177,19 @@ pub struct Prefs {
     pub timeline_layer_w: f32,
     /// The timeline's parenting view (ADR 0113): the layer list shows each layer's parent.
     pub timeline_parenting: bool,
+    pub(crate) stagger_hold_first: bool,
+    pub(crate) stagger_overwrite: bool,
+    pub(crate) stagger_stretch_tweens: bool,
+    pub(crate) stagger_padding: crate::stagger_ui::Padding,
+    /// What the Frame Picker's pictures sit on (#984).
+    #[serde(deserialize_with = "lenient_thumbnail_background")]
+    pub thumbnail_background: ThumbnailBackground,
     /// Keyboard shortcuts the user changed: action id → its full list of keys (empty =
     /// unbound). Actions not listed keep their defaults (`keymap`).
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+    /// Last-used tool in each toolbar group, keyed by stable slot and shortcut action IDs.
+    #[serde(deserialize_with = "crate::tool_flyouts::read_faces", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) tool_faces: crate::tool_flyouts::Faces,
     /// Keep a crash-recovery copy of unsaved work (ADR 0015).
     pub autosave: bool,
     /// Longest time unsaved work goes without a recovery copy, in seconds.
@@ -274,6 +305,11 @@ impl Default for Prefs {
             timeline_short_rows: false,
             timeline_layer_w: LAYER_W_DEFAULT,
             timeline_parenting: false,
+            stagger_hold_first: false,
+            stagger_overwrite: false,
+            stagger_stretch_tweens: false,
+            stagger_padding: Default::default(),
+            thumbnail_background: ThumbnailBackground::Stage,
             shortcuts: Default::default(),
             autosave: true,
             autosave_secs: 60,
@@ -291,6 +327,7 @@ impl Default for Prefs {
             test_movie_window: true,
             test_movie_pos: None,
             workspaces: crate::dock::Workspaces::default(),
+            tool_faces: Default::default(),
             aids: Default::default(),
             sound_volume: 1.0,
             sound_muted: false,
@@ -528,6 +565,9 @@ impl SystemFonts {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use tests::TempProfile;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,13 +737,13 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    struct TempProfile {
-        dir: std::path::PathBuf,
+    pub(crate) struct TempProfile {
+        pub(crate) dir: std::path::PathBuf,
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     impl TempProfile {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!("anicraft-prefs-{label}-{}-{n}", std::process::id()));
@@ -737,7 +777,7 @@ mod tests {
         app.preview_look(&ctx, Some(Palette::HighContrast), None, Some(1.75));
         assert_eq!((app.prefs.theme, app.prefs.ui_scale), (Palette::HighContrast, 1.75));
 
-        // Direct prefs.save() (as recent::sync, brush_panel, dock_ui, rulers, etc. call)
+        // Saving Prefs directly
         // must save the unrelated change without overwriting the user's saved look.
         app.prefs.start_screen = false;
         app.prefs.save().expect("unrelated direct save");

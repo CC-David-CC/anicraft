@@ -418,3 +418,32 @@ fn the_fill_and_stroke_squares_open_their_colour_pickers() {
         assert!(nodes.iter().any(|(l, _)| l == picker), "a click on {square} opens its picker");
     }
 }
+
+#[test]
+fn choosing_no_stroke_colour_closes_the_picker() {
+    let (mut app, ctx) = opened_with_tree();
+    app.s.style.use_stroke = true;
+    let tall = 1400.0;
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        nodes = nodes_after(&ctx, &mut app, tall, Vec::new());
+    }
+    let square = nodes.iter().find(|(l, _)| l == "Stroke colour").expect("stroke swatch").1;
+    let at = pos2(square.left() + 4.0, square.top() + 4.0);
+    nodes_after(&ctx, &mut app, tall, vec![Event::PointerMoved(at)]);
+    nodes_after(&ctx, &mut app, tall, vec![button(at, true)]);
+    nodes_after(&ctx, &mut app, tall, vec![button(at, false)]);
+    for _ in 0..3 {
+        nodes = nodes_after(&ctx, &mut app, tall, Vec::new());
+    }
+    let at = nodes.iter().find(|(l, _)| l == "No colour").expect("No colour in the stroke picker").1.center();
+    nodes_after(&ctx, &mut app, tall, vec![Event::PointerMoved(at)]);
+    nodes_after(&ctx, &mut app, tall, vec![button(at, true)]);
+    nodes_after(&ctx, &mut app, tall, vec![button(at, false)]);
+    assert_eq!(crate::colour::picking(&ctx), None, "the closing frame gives the stage back at once");
+    for _ in 0..3 {
+        nodes = nodes_after(&ctx, &mut app, tall, Vec::new());
+    }
+    assert!(!app.s.style.use_stroke, "the stroke is off");
+    assert!(!nodes.iter().any(|(l, _)| l == "Colour picker"), "the stroke picker is closed");
+}

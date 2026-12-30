@@ -201,3 +201,19 @@ fn exit_codes_come_from_the_variant() {
         assert_eq!(e.exit_code(), 1, "{e}");
     }
 }
+
+/// A file opened by the CLI keeps the fingerprint of the bytes it read, so a Save after another
+/// process replaced the file is refused and the newer file stays.
+#[test]
+fn a_cli_opened_file_refuses_a_save_after_it_changed_on_disk() {
+    let dir = std::env::temp_dir().join(format!("anicraft-cli-open-conflict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("walk.anicraft");
+    format::save(&anicraft_doc::sample::demo(), &path).unwrap();
+    let mut s = open_session(Source::File(path.as_path())).unwrap();
+    std::fs::write(&path, "a newer version from elsewhere").unwrap();
+    assert!(s.execute("file.save", &json!({})).is_err(), "Save refuses");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "a newer version from elsewhere");
+    let _ = std::fs::remove_dir_all(&dir);
+}

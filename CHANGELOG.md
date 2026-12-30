@@ -1,6 +1,188 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-29)
+
+* **Absent Tools colours are marked with a red slash** (#1045). When the fill or stroke is
+  No colour, its Tools swatch now shows a red slash, so an absent colour no longer looks like
+  white or transparent.
+* **Choosing No colour closes the colour picker, and the stage is the tools' again at once**
+  (#1047). The Stroke picker stayed open after No colour turned the stroke off; it now closes
+  like an ordinary swatch. Closing a picker by a swatch, No colour, or a colour taken from the
+  stage also hands the stage back immediately, so a Pen press straight after closing is no
+  longer swallowed.
+* **A failed autosave of a document in another tab is reported and retried.** Autosave now
+  checks the documents in the background tabs as well as the shown one. When a copy of a
+  background document fails, the status bar names that document and AniCraft keeps trying
+  while its tab stays where it is; before, the failure went unnoticed and the copy was not
+  written again until the document was shown.
+* **A save or autosave that would be too large to open again is refused with the reason.** An
+  .anicraft file over the 1 GB limit that AniCraft reads is now refused on save and autosave, with
+  its size, the limit, and what to remove, and the file on disk is left as it was. Before, the
+  file was written and then could not be opened.
+* **Stage playback no longer plays the next scene's sounds past the end of the scene.** When the
+  playhead reaches the end of a scene (or is about to loop), only that scene's sounds are playing,
+  so a window that is covered or not redrawn can no longer let the next scene's sound through.
+  Event sounds still ringing at the end play out as before. Test Movie and exports are unchanged.
+* **Cancelling a video export stops an encoder that has stalled.** A cancel now ends an ffmpeg
+  that has stopped reading its input, or that keeps running after its input has ended, within
+  moments, and the existing file is kept. Before, the export could wait for the encoder
+  indefinitely.
+* **A failed image or web export keeps the file it would have replaced** (A10). Export Frame as
+  PNG or SVG, the PNG and SVG sequences, Export Animated GIF, Animated PNG and WebP, Export Lottie
+  Animation and Export HTML Canvas write each file in full beside the target first, then put it in
+  place. A write that fails part-way (a full disk, an encoder error) leaves the previous file
+  byte for byte and no temporary file. A sprite sheet's PNG and its frame map go in place together:
+  if the second can't be written, the first goes back to its old version.
+* **Animated GIF and sprite sheet timing above 50 fps** (A12). A GIF stores delays in whole
+  centiseconds and browsers slow down anything under 2 cs, so a 60 fps movie used to play about
+  a fifth too slowly, and 120 and 240 fps movies 2.4 and 4.8 times too slowly. Up to 50 fps a GIF is unchanged. Above 50 fps it keeps
+  fewer frames, each shown for 2 cs or more, taking each from the movie at the moment it starts,
+  so the running time stays within a centisecond of the movie's. Publish and the command line get
+  the same timing. A sprite sheet keeps every frame and writes each frame's duration in
+  milliseconds, rounded so the total matches the running time within a millisecond at any rate;
+  it used to write centiseconds, which could not represent 240 fps.
+* **Single-frame exports stop at the end of the current scene** (A14). Export Frame as PNG used to
+  draw the next scene's frame when the frame number ran past the scene's end, while Export Frame as
+  SVG refused it. Both now refuse a frame past the current scene's last frame, and name the frame
+  and the scene's frame count. Movie-wide ranges (`from`, `to`) are unchanged.
+* **Lottie files open whatever the position of their layers** (A15). A `.json` file was taken for
+  a Lottie animation only if its first megabyte held the word `layers`, so one with large assets
+  first fell through to the native reader and failed with a misleading error. AniCraft now
+  recognises a Lottie by its top-level structure, up to the Lottie size limit. Native `.json`
+  documents still open as before, and a damaged Lottie file is reported as a Lottie file.
+* **Safer saving over existing files.** Save refuses when the file changed on disk since the
+  document was opened or last saved, so a newer version is not overwritten; Save As still keeps
+  your version under another name, and reopening the file takes the version on disk. A read-only
+  document file is not replaced, and a replaced document keeps its file permissions. A recovery
+  copy no longer points Save at an original that changed after the copy was written, even within
+  the same second.
+* **Publish reports failure to scripts and assistants.** When a format fails or a publish is
+  cancelled, `file.publish` now exits with status 1 on the command line, marks the assistant
+  tool result as an error, and sets `"ok": false` in `serve`. The full report (each format's
+  files and messages) is still shown with the error, and a publish where only some formats
+  worked still lists the files it wrote. Skipped formats alone still count as success.
+* **Publish warns when artwork was left out.** When a format's frame is too large to draw and
+  artwork is left out, the publish report says so, and the warning is kept in the result for
+  scripts and assistants.
+* **The browser archive failure is no longer hidden.** In the browser version, when several
+  published files can't be packed into one ZIP download, the final status now shows that
+  failure instead of a success message.
+* **A finished format is never dropped from the publish report.** A format's result could go
+  missing from the report when the publish finished at the same moment it arrived.
+* **Exports and publishing protect the files they would replace.** An export never replaces
+  the document it was made from, even when you confirm, and a hard link to that document
+  counts as the document too, on Windows as on Unix.
+  A PNG or SVG sequence asks before it replaces a frame, by the frame's name, also where its
+  folder can't be listed, and asks about no other file in the folder. Publish lists and asks
+  about each frame file it writes, so a frame another program put there isn't replaced
+  without asking, and two formats can't write the same frame. A sprite sheet's image must be
+  a `.png` file, with its frame map beside it as `.json`, and the two can't be one file.
+* **Break Apart keeps a faded shape's look.** Breaking apart a half-transparent instance whose
+  artwork is a filled, stroked shape no longer changes how it looks: the shape now fades as one,
+  so where its stroke lies over its fill the two no longer show through each other.
+* **MP4 video without ffmpeg** (#1073, ADR 0149). **Export Video**, Publish, the command line and
+  assistants make MP4 (and, by file name, M4V and MOV through Export Video) with AniCraft's own
+  H.264 and AAC encoders, so there is nothing to install. MP4 is now the default for new exports
+  and Publish settings; saved file names don't change, but a saved Publish name with no extension
+  now makes an MP4 instead of a WebM. MP4 colour is now BT.709, limited range, and tagged, so
+  colours can shift slightly from earlier exports. ffmpeg is still used for WebM, for video
+  import, when the `ffmpeg` parameter names one, and for video larger or faster than the built-in
+  encoder takes at its quality (without it, that export is refused before any frame is drawn). The
+  encoder settings (quality, bitrate limit, keyframes, profile) apply to the built-in encoder too;
+  lossless, 4:2:2 and 4:4:4 colour, their profiles, and a quality together with a bitrate limit
+  need ffmpeg. The result's `encoder` says which one ran.
+* **Ctrl-C during a CLI video export no longer leaves a hidden temporary file** (#1097).
+  Interrupting `anicraft-cli` while it exports video (or ending it with a termination
+  signal) removes the `.anicraft-video-…` file beside the output, and the process still
+  exits as interrupted.
+* **A damaged agent settings file says why agents can't connect.** When `agents.json` in the
+  settings folder can't be read as the agent settings, agents stay out and the status bar now
+  shows "AI agents can't connect" with the reason on hover, instead of showing nothing.
+* **Saving through a symbolic link keeps the link.** Saving a document whose file is a symbolic
+  link now writes the file the link points at, instead of replacing the link with a regular file
+  and leaving its target unchanged. A save that fails partway also removes its temporary file
+  instead of leaving it beside the document.
+* **Help and guide corrections.** `anicraft-cli run --help` now says that a bare script array is
+  not rolled back when a step fails (earlier exports stay), while a saved command leaves the
+  document unchanged; the guide names Slovak and Brazilian Portuguese as the interface languages
+  release builds include, explains that the window offers 1 to 120 fps while `doc.set_stage`
+  accepts up to 240, and lists all six MCP tools including `agent_folders`. The release and web
+  pages now say that releases carry the web zip and the FreeBSD `.pkg` packages.
+* **Find Next from the Find field, panels reopening where they were, and the zoom field
+  selecting its number** (#1094). **F3** and **Shift+F3** now step through the results while
+  the cursor is in the Find field, instead of doing nothing there. A panel that was alone in
+  its dock group reopens in a group of its own where it was, instead of as a tab of the next
+  group. Clicking the zoom field selects the number already there, so typing replaces it.
+* **AI agents and autosave keep working while the window is covered** (#1096). With AniCraft
+  behind another window, an agent's edit no longer waits out its 60 seconds and fails
+  unapplied, and a recovery copy that falls due while the window is covered, minimized or in
+  the background is still written, so a crash then no longer loses work autosave should have
+  protected. Only painting waits for the window to be shown again.
+
+
+* **Selecting a frame selects its artwork for Edit Multiple Frames** (#1025, #1077). Clicking a
+  frame cell with **Edit Multiple Frames** on now takes its artwork as the multi-frame selection,
+  including a shape tween's outline that only its end keyframe holds: **Delete** removes it from
+  that keyframe, and reports how many items it actually removed. Artwork on an armature layer no
+  longer disappears from the selection, and a bone, width point or pin picked with a tool no
+  longer takes **Delete** ahead of the artwork. Edit Multiple Frames changes only the keyframes
+  between its markers: an outline that shows inside them but belongs to a keyframe past them is
+  left alone, and Clear, Cut, Move and the other multi-frame edits report how many items they left.
+  A frame click on a blank frame lets go of the earlier multi-frame selection, so Delete no longer
+  reaches artwork that was selected before it. Selecting frames says in the status line how many
+  elements it selected, or that no artwork is selected on a blank frame.
+* **A step-by-step guide to setting up ffmpeg for video** (#1064, in part). The guide's Video
+  section now has **Setting up ffmpeg** for Windows, macOS, Linux and FreeBSD: where to get it,
+  how to put it on your path or set `ANICRAFT_FFMPEG`, how to check for the encoders WebM and
+  MP4 need, and why WebM is the royalty-free default. The troubleshooting page lists
+  the causes of a failed video export or import. The message AniCraft shows when ffmpeg can't be
+  started now names that section.
+* **A background for the Frame Picker's pictures** (#984; reported by ssyah00). Frames now sit
+  on the document's Stage colour instead of the panel's, so black artwork shows in a dark theme
+  and white artwork in a light one. **Background** in the panel also offers Light, Dark and
+  Checkerboard; the choice is kept from session to session and changes neither the artwork nor
+  exports.
+* **Ink Bottle on a raw fill restyles its outline instead of adding one behind it** (#1041, reported by aaronzuefeldt).
+  Clicking inside a merge-drawing fill with the **Ink Bottle** (**S**) now updates the lines
+  running along its outer outline and holes in place (and adds raw line work for any missing
+  part of the outline) instead of stroking the fill element underneath the existing lines.
+  A line that continues past the outline is restyled as a whole, tail included.
+* **Document Settings from the stage menu** (#1023, reported by viktorbob). Right-click an empty
+  spot of the stage and choose **Document Settings** (also Modify › Document Settings, Ctrl+J).
+* **Create Classic Tween, Create Shape Tween and Remove Tween act on every selected layer** (#985).
+  Selecting frames across layers and choosing **Insert › Create Classic Tween**,
+  **Insert › Create Shape Tween** or **Insert › Remove Tween** (or from the timeline's menus)
+  now creates or removes tweens on every selected layer whose span meets the selection, in one
+  undo step. **Remove Tween** stays available whenever at least one selected layer has a tween
+  in the selection, leaving layers without tweens unchanged.
+* **Shapes with a single gap in their outline fill whole** (#1018). A Flash (.fla) or XFL shape
+  whose outline has one gap, such as one that stops short of a corner, now fills its whole area;
+  only that gap is bridged, instead of the fill cutting straight across the shape. An outline
+  with several gaps still closes each run on its own, so its fill can still cut across the shape.
+* **Encoder settings for video export** (#752, reported by henok-ts): `file.export_video` and
+  Publish Settings › Video set the quality (crf), a bitrate limit for the picture, the most frames
+  between keyframes, the H.264 profile and the colour detail (4:2:0, 4:2:2, 4:4:4). Each is
+  optional, and left out the video is made as before. Settings that can't make a video are
+  refused before ffmpeg starts. A document that sets any of them is saved as format version 7,
+  so an older build refuses to open it instead of dropping the settings; with none set it is
+  written as before.
+* **Raw artwork keeps its place in the stacking order** (#961). Local brush edits and
+  partial merges no longer hide or erase distant strokes, and moving raw artwork keeps it
+  beneath Drawing Objects, groups and symbol instances instead of bringing it in front of them.
+
+**Known issue:** importing a legacy .fla file drops Classic tween easing, so eased tweens
+become linear (#1053).
+
+* Brush strokes respond to shared tablet pressure on Windows, macOS, X11, Xwayland,
+  and native Wayland. On native Wayland, once a pen is first used over the editor, floating panels
+  and Test Movie stay inside the editor so the pen can still operate them; mouse-only sessions
+  keep their windows. Client-side title bars
+  still need a mouse.
+* **Tool flyouts** (#887, backlog P-024). Click a grouped button to use its displayed tool,
+  or hold and drag to choose another. The corner triangle, right-click, and keyboard also
+  open the choices. Each group remembers its last-used tool across restarts, including
+  tools chosen by shortcut. Snap to Objects and the fill and stroke swatches stay visible
+  while the tool list scrolls.
 
 * **Agents in the open window without the launcher.** Preferences › Agents › **Let AI agents
   use this window** (off until you turn it on) lets agents edit the AniCraft window you have open through
@@ -8,6 +190,9 @@
   same loopback link, token and agent folders. With the flag the launcher's switch still decides.
   `--control` with `mcp --bridge` still works for now (deprecated). docs/mcp.md now starts with
   how to set up the CLI, for the open window and headless.
+* **A failed or cancelled video export now leaves an existing file in place.** `file.export_video`
+  writes to a sibling temporary file and moves it into place only after ffmpeg succeeds, removing
+  the temporary file on failure or cancel.
 * **Array panel** (Window › Array): preview and commit Linear, Grid, and Radial
   layouts, including Circle and Spiral. Property stops and easing vary transforms,
   colour effects, and filters across instances. Spatial output can give each
@@ -121,6 +306,27 @@
   the first time a click with the Selection tool takes one piece of merged drawing that has
   others joined to it, the status bar says that a double-click selects them all. It is said
   once; a preference remembers it.
+* **Moving artwork leaves a faint ghost and hides the selection box** (#592, #586, backlog P-057):
+  dragging a selection with the Selection tool, Free Transform (by its body), Subselection or Edit
+  Multiple Frames now keeps a faint picture of the artwork at its press position underneath the
+  live artwork until you let go. The Selection tool also hides the selection box and raw
+  selection stipple while the button is held (symbol instances and groups show a small unfilled
+  circle at their transformation point instead); Free Transform keeps its box and handles.
+* **Selected and IME composition text is readable in every theme** (#765, reported by JoeBut):
+  highlighted text and Input Method Editor preedit characters in text fields now use the
+  palette's main text colour over the selection highlight instead of the accent colour. The text
+  cursor and the underlines under preedit characters now use theme colours too, and a focused text
+  field's outline is drawn in the text colour.
+
+* **Lottie export keeps slow-starting eases after a hold as Bézier keys** (#757, reported by
+  henok-ts): when a held property starts moving gently with a slow-starting ease (such as Quad In,
+  Cubic In or Back In), Lottie export no longer swallows the ease's first frame into the hold and
+  breaks the motion into extra keys.
+* **Guide layers inside a symbol stay inside the symbol** (#761, reported by T3rragon): plain
+  and motion-guide layers on a symbol's timeline no longer show or answer clicks on a parent
+  timeline's stage; they appear only while editing that symbol (including edit-in-place, on the
+  edited instance alone) and still steer guided tweens inside it.
+
 * **Third issue batch** (M8, ADR 0136; backlog P-012, P-018, P-020, P-021). Fifteen pull
   requests from outside, merged with their commits and listed below, by Yusuf Mantam (YusufMntm),
   Ap3pp3rs94 and Will Makes (WillMakes), with these fixes on top:

@@ -691,6 +691,16 @@ pub fn to_lottie_keyed(doc: &Document, name: &str, from: u32, to: u32, backgroun
                 record(&mut notes, flags, usize::MAX - (item.element.0 as usize).min(usize::MAX / 2));
                 continue;
             };
+            // Joined raw pieces composite their shared edges as one coverage natively; Lottie
+            // paints each piece over the last, so translucent joined pieces can differ at seams.
+            let translucent = match &s.fill {
+                Some(Fill::Solid { color, .. }) => color.a < 1.0,
+                Some(Fill::Gradient { stops, .. }) => stops.iter().any(|(_, c)| c.a < 1.0),
+                None => false,
+            } || s.stroke.as_ref().is_some_and(|l| l.color.a < 1.0);
+            if item.joins && translucent {
+                flags.insert("translucent joined shapes (painted piece by piece)");
+            }
             s.matte = matte;
             let shape: Structure = s.paths.iter().map(|b| (b.closed, b.v.len())).collect();
             let bitmap = s.bitmap.map(|id| id.0);

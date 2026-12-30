@@ -4,13 +4,19 @@
 //!
 //! Polygon sends its corners to the Lasso's own command (`raw.select_area`); the wand runs
 //! `raw.select_wand`. Shift adds to the selection in every mode.
+//!
+//! The two Fill modes (#930) take the same loops but fill what they enclose, with
+//! `paint.lasso_fill`, in the Brush's paint mode; they select nothing.
 
 use crate::a11y::Named;
 use crate::app::{App, Drag, Tool};
 use crate::icons::Icon;
 use crate::pathtools::Xf;
 use crate::theme::T;
+use anicraft_doc::{ElementId, LayerId};
+use anicraft_engine::cmds_brush::PaintMode;
 use anicraft_engine::cmds_wand::{DEFAULT_THRESHOLD, MAX_THRESHOLD, Smoothing};
+use anicraft_engine::editing::Opened;
 use anicraft_engine::geom::Vec2;
 use egui::{Key, Modifiers, Pos2, Stroke};
 use serde_json::{Value, json};
@@ -27,16 +33,22 @@ pub enum Mode {
     Freehand,
     Polygon,
     Wand,
+    /// Lasso Fill: a freehand loop fills the area it encloses on release (#930).
+    Fill,
+    /// Polygon Fill: straight sides between clicked corners fill the area on close (#930).
+    FillPolygon,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::Freehand, Mode::Polygon, Mode::Wand];
+    pub const ALL: [Mode; 5] = [Mode::Freehand, Mode::Polygon, Mode::Wand, Mode::Fill, Mode::FillPolygon];
 
     pub fn label(self) -> &'static str {
         match self {
             Mode::Freehand => tr_noop!("Lasso"),
             Mode::Polygon => tr_noop!("Polygon"),
             Mode::Wand => tr_noop!("Magic Wand"),
+            Mode::Fill => tr_noop!("Lasso Fill"),
+            Mode::FillPolygon => tr_noop!("Polygon Fill"),
         }
     }
 
@@ -45,6 +57,8 @@ impl Mode {
             Mode::Freehand => tr_noop!("Drag a freehand loop round what to select."),
             Mode::Polygon => tr_noop!("Click to place each corner of a straight-sided area. Double-click, press Enter or click the first corner to close it; Backspace takes the last corner back, Esc cancels."),
             Mode::Wand => tr_noop!("Click an area of colour in a bitmap that has been broken apart (Modify › Break Apart) to select it."),
+            Mode::Fill => tr_noop!("Drag a freehand loop round an area: when you let go, the area fills with the current colour, in the Brush's paint mode."),
+            Mode::FillPolygon => tr_noop!("Click to place each corner of a straight-sided area. Double-click, press Enter or click the first corner to close it and fill it with the current colour; Backspace takes the last corner back, Esc cancels."),
         }
     }
 
@@ -53,7 +67,24 @@ impl Mode {
             Mode::Freehand => Icon::Lasso,
             Mode::Polygon => Icon::PolygonLasso,
             Mode::Wand => Icon::MagicWand,
+            Mode::Fill => Icon::LassoFill,
+            Mode::FillPolygon => Icon::PolygonLassoFill,
         }
+    }
+
+    /// Whether a drag draws the loop (Lasso and Lasso Fill).
+    pub fn freehand(self) -> bool {
+        matches!(self, Mode::Freehand | Mode::Fill)
+    }
+
+    /// Whether the loop is placed by clicking corners (Polygon and Polygon Fill).
+    pub fn polygon(self) -> bool {
+        matches!(self, Mode::Polygon | Mode::FillPolygon)
+    }
+
+    /// Whether the loop fills the area it encloses instead of selecting what is in it.
+    pub fn fills(self) -> bool {
+        matches!(self, Mode::Fill | Mode::FillPolygon)
     }
 }
 
@@ -79,15 +110,37 @@ pub fn smoothing_label(s: Smoothing) -> &'static str {
     }
 }
 
-/// The Lasso's options in Properties: its mode and, for the wand, threshold and smoothing.
+/// The Lasso's options in Properties: the fill swatch, Lock Fill, its mode and, for the wand,
+/// threshold and smoothing. The swatch is the Tools panel's Fill, the same state, and is enabled
+/// in every mode: the artist picks the colour before choosing a Fill mode. The swatch and Lock
+/// Fill sit above the modes, so switching mode moves nothing.
 pub fn props(app: &mut App, ui: &mut egui::Ui) {
+    let mut st = app.s.style.clone();
+    let bitmaps = crate::colour_panel::bitmaps(app);
+    let mut set = None;
+    crate::panels::row(ui, tr!("Fill"), |ui| set = crate::panels::fill_swatch(ui, &mut st, &bitmaps, false));
+    app.s.style = st;
+    // A type, stops or bitmap: the same command the Tools panel's Fill runs.
+    if let Some(edit) = set {
+        crate::colour_panel::apply_set(app, &edit, false);
+    }
+    // Lock Fill is the Paint Bucket's and the Brush's flag, shown in every mode so the layout holds.
+    let mut lock = app.s.style.lock_fill;
+    crate::panels::row_prose(ui, tr!("Lock fill"), |ui| {
+        if crate::theme::checkbox(ui, &mut lock, "").named(tr!("Lock fill")).on_hover_text(tr!("On: a gradient or bitmap is poured where it lies on the stage, so it runs on across shapes. Off: each shape gets it fitted to its own bounds.")).changed() {
+            app.run("paint.lock_fill", json!({"on": lock}));
+        }
+    });
     crate::panels::row_prose(ui, tr!("Mode"), |ui| {
         let side = ui.spacing().interact_size.y;
         for m in Mode::ALL {
             let (r, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
             let name = crate::i18n::t(m.label());
             let resp = crate::dock_ui::icon_button(ui, r, egui::Id::unique(("lasso_mode", m.label())), m.icon(), name, Some(app.lasso_mode == m)).on_hover_text(crate::i18n::t(m.hint()));
-            if resp.clicked() {
+            if resp.clicked() && app.lasso_mode != m {
+                if app.drag != Drag::Lasso {
+                    cancel_polygon(app);
+                }
                 app.lasso_mode = m;
             }
         }
@@ -127,6 +180,47 @@ pub fn report(app: &mut App, v: &Value) {
     }
 }
 
+/// One edit level the corners were placed in: the symbol or group open there, the instance it
+/// was opened from, and the frame.
+type PolygonEditingLevel = (Opened, Option<(LayerId, ElementId)>, u32);
+
+/// The mode and coordinate space in which the pending corners were placed.
+pub(crate) struct PolygonTarget {
+    mode: Mode,
+    scene: usize,
+    layer: LayerId,
+    frame: u32,
+    revision: u64,
+    editing: Vec<PolygonEditingLevel>,
+}
+
+impl PolygonTarget {
+    fn capture(app: &App) -> Self {
+        Self {
+            mode: app.lasso_mode,
+            scene: app.s.scene,
+            layer: app.s.layer,
+            frame: app.s.frame,
+            revision: app.s.revision,
+            editing: app.s.editing.iter().map(|level| (level.open, level.instance, level.frame)).collect(),
+        }
+    }
+
+    fn matches(&self, app: &App) -> bool {
+        self.mode == app.lasso_mode
+            && self.scene == app.s.scene
+            && self.layer == app.s.layer
+            && self.frame == app.s.frame
+            && self.revision == app.s.revision
+            && self.editing.iter().copied().eq(app.s.editing.iter().map(|level| (level.open, level.instance, level.frame)))
+    }
+}
+
+fn cancel_polygon(app: &mut App) {
+    app.lasso.clear();
+    app.lasso_target = None;
+}
+
 /// A click with the Lasso: nothing selected (freehand), a corner (Polygon) or the wand.
 pub fn click(app: &mut App, at: Vec2, xf: Xf, shift: bool, multi: bool) {
     match app.lasso_mode {
@@ -136,7 +230,13 @@ pub fn click(app: &mut App, at: Vec2, xf: Xf, shift: bool, multi: bool) {
             }
             app.run("raw.select_area", json!({"points": [], "add": shift}));
         }
-        Mode::Polygon => {
+        // A loop fills or selects on release, so a click alone encloses nothing.
+        Mode::Fill => {}
+        Mode::Polygon | Mode::FillPolygon => {
+            if !placing(app) {
+                cancel_polygon(app);
+                app.lasso_target = Some(PolygonTarget::capture(app));
+            }
             let near = |a: Vec2, b: Vec2| xf.to_screen(a).distance(xf.to_screen(b));
             // On the first corner again: closed.
             if app.lasso.len() >= 3 && app.lasso.first().is_some_and(|f| near(*f, at) <= CLOSE) {
@@ -169,16 +269,31 @@ pub fn click(app: &mut App, at: Vec2, xf: Xf, shift: bool, multi: bool) {
     }
 }
 
-/// Closes the polygon in progress and selects what is inside it.
+/// Closes the polygon in progress and selects what is inside it, or fills it.
 pub fn close_polygon(app: &mut App, shift: bool, multi: bool) {
-    if app.lasso_mode != Mode::Polygon || app.drag != Drag::None {
+    if app.drag != Drag::None {
+        return;
+    }
+    if !placing(app) {
+        cancel_polygon(app);
         return;
     }
     let pts = std::mem::take(&mut app.lasso);
+    app.lasso_target = None;
     if pts.len() < 3 {
         return;
     }
     let points: Vec<[f32; 2]> = pts.iter().map(|p| [p.x, p.y]).collect();
+    finish(app, points, shift, multi);
+}
+
+/// A loop the Lasso drew, closed: in a select mode it selects what it encloses (`raw.select_area`);
+/// in a Fill mode it fills the area it encloses (`paint.lasso_fill`).
+pub fn finish(app: &mut App, points: Vec<[f32; 2]>, shift: bool, multi: bool) {
+    if app.lasso_mode.fills() {
+        fill(app, points);
+        return;
+    }
     if multi {
         app.onion_ui.sel.clear();
     }
@@ -187,9 +302,50 @@ pub fn close_polygon(app: &mut App, shift: bool, multi: bool) {
     }
 }
 
+/// Lasso Fill: the loop's area takes the fill swatch's colour, placed in the Brush's paint mode
+/// (so Paint Selection clips it to the selected fills, as it clips a stroke). Says so when that
+/// mode leaves nothing to fill (rule 15: never a quiet no-op).
+fn fill(app: &mut App, points: Vec<[f32; 2]>) {
+    // The swatch is None: nothing is poured, and the status says why (rule 15). The engine
+    // refuses the same for the automation interface.
+    if !app.s.style.use_fill {
+        app.status_err(no_fill_text());
+        return;
+    }
+    let mode = app.brush.mode;
+    let Some(v) = app.run("paint.lasso_fill", json!({"points": points, "mode": mode.key()})) else { return };
+    // A fill that paints resolves an earlier No fill refusal: its message must not outlive that.
+    if app.status.as_ref().is_some_and(|s| s.error && s.text == no_fill_text()) {
+        app.status = None;
+    }
+    if v["painted"].as_bool() == Some(false) {
+        app.status_ok(match mode {
+            PaintMode::Selection => tr!("Nothing filled: Paint Selection fills only inside the selected fills. Select them with the Selection tool first."),
+            PaintMode::Inside => tr!("Nothing filled: Paint Inside fills only inside the fill where the loop starts."),
+            _ => tr!("Nothing filled: the loop doesn't enclose an area to fill."),
+        });
+    }
+}
+
+/// The refusal when the Fill swatch is None: nothing is poured.
+fn no_fill_text() -> &'static str {
+    tr!("Nothing filled: the Fill swatch is set to No fill. Pick a colour in the Fill swatch, then fill again.")
+}
+
 /// Whether a polygon is being placed.
 pub fn placing(app: &App) -> bool {
-    app.tool == Tool::Lasso && app.lasso_mode == Mode::Polygon && app.drag == Drag::None && !app.lasso.is_empty()
+    app.tool == Tool::Lasso
+        && app.lasso_mode.polygon()
+        && app.drag == Drag::None
+        && !app.lasso.is_empty()
+        && app.lasso_target.as_ref().is_some_and(|target| target.matches(app))
+}
+
+/// A double-click closes a polygon, as Enter does: its second click placed no corner.
+pub fn double_click(app: &mut App, shift: bool, multi: bool) {
+    if app.lasso_mode.polygon() {
+        close_polygon(app, shift, multi);
+    }
 }
 
 /// The keys of a polygon in progress: Enter closes it, Backspace takes the last corner back,
@@ -199,7 +355,7 @@ pub fn keys(app: &mut App, ui: &egui::Ui, shift: bool, multi: bool) {
         return;
     }
     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        app.lasso.clear();
+        cancel_polygon(app);
     } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
         app.lasso.pop();
     } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::SHIFT, Key::Enter)) {
@@ -207,11 +363,14 @@ pub fn keys(app: &mut App, ui: &egui::Ui, shift: bool, multi: bool) {
     }
 }
 
-/// Corners left over from another mode are dropped (the freehand loop keeps its own while it
-/// is being dragged).
+/// Drop corners from a different operation or edit target, but leave an active freehand drag.
 pub fn upkeep(app: &mut App) {
-    if app.tool == Tool::Lasso && app.lasso_mode != Mode::Polygon && app.drag != Drag::Lasso && !app.lasso.is_empty() {
-        app.lasso.clear();
+    if app.drag != Drag::Lasso
+        && (app.tool != Tool::Lasso
+            || app.lasso.is_empty()
+            || !app.lasso_target.as_ref().is_some_and(|target| target.matches(app)))
+    {
+        cancel_polygon(app);
     }
 }
 
@@ -293,5 +452,154 @@ mod tests {
         click(&mut app, Vec2::new(150.0, 150.0), XF, false, false);
         assert!(app.s.selection.is_empty());
         assert!(app.status.as_ref().is_some_and(|s| s.text.contains("bitmap")), "{:?}", app.status.as_ref().map(|s| &s.text));
+    }
+
+    /// Polygon Fill closes on its first corner and fills the loop it made, as one new area on
+    /// empty stage, and selects nothing.
+    #[test]
+    fn polygon_fill_fills_the_area_it_closes() {
+        let mut app = app();
+        app.lasso_mode = Mode::FillPolygon;
+        let before = app.s.visible_elements().len();
+        for (x, y) in [(400.0, 300.0), (500.0, 300.0), (500.0, 360.0), (400.0, 360.0)] {
+            click(&mut app, Vec2::new(x, y), XF, false, false);
+        }
+        click(&mut app, Vec2::new(401.0, 301.0), XF, false, false);
+        assert!(app.lasso.is_empty() && !placing(&app), "closed on the first corner");
+        assert_eq!(app.s.visible_elements().len(), before + 1, "the loop filled one new area");
+        assert!(app.s.selection.is_empty(), "a fill selects nothing");
+    }
+
+    /// A double-click closes a polygon and fills it: its second click placed no corner, and the
+    /// double-click then closes the loop as Enter does.
+    #[test]
+    fn double_click_closes_a_polygon_and_fills_it() {
+        let mut app = app();
+        app.lasso_mode = Mode::FillPolygon;
+        let before = app.s.visible_elements().len();
+        for (x, y) in [(400.0, 300.0), (500.0, 300.0), (500.0, 360.0), (400.0, 360.0), (400.0, 360.0)] {
+            click(&mut app, Vec2::new(x, y), XF, false, false);
+        }
+        assert!(placing(&app), "the double-click's second click placed no corner, so the polygon is still open");
+        double_click(&mut app, false, false);
+        assert!(app.lasso.is_empty() && !placing(&app), "the double-click closed the polygon");
+        assert_eq!(app.s.visible_elements().len(), before + 1, "the loop filled one new area");
+    }
+
+    #[test]
+    fn switching_to_polygon_fill_does_not_paint_pending_selection_corners() {
+        let mut app = app();
+        app.lasso_mode = Mode::Polygon;
+        let revision = app.s.revision;
+        for (x, y) in [(400.0, 300.0), (500.0, 300.0), (500.0, 360.0)] {
+            click(&mut app, Vec2::new(x, y), XF, false, false);
+        }
+        assert!(placing(&app));
+        app.lasso_mode = Mode::FillPolygon;
+        close_polygon(&mut app, false, false);
+        assert!(app.lasso.is_empty());
+        assert_eq!(app.s.revision, revision);
+    }
+
+    #[test]
+    fn switching_frames_does_not_paint_pending_polygon_corners() {
+        let mut app = app();
+        app.lasso_mode = Mode::FillPolygon;
+        let revision = app.s.revision;
+        for (x, y) in [(400.0, 300.0), (500.0, 300.0), (500.0, 360.0)] {
+            click(&mut app, Vec2::new(x, y), XF, false, false);
+        }
+        assert!(placing(&app));
+        app.s.frame += 1;
+        close_polygon(&mut app, false, false);
+        assert!(app.lasso.is_empty());
+        assert_eq!(app.s.revision, revision);
+    }
+
+    /// The Fill modes take freehand loops or corners and fill; the select modes don't.
+    #[test]
+    fn fill_modes_are_freehand_or_polygon_and_fill() {
+        assert!(Mode::Fill.freehand() && Mode::Fill.fills() && !Mode::Fill.polygon());
+        assert!(Mode::FillPolygon.polygon() && Mode::FillPolygon.fills() && !Mode::FillPolygon.freehand());
+        assert!(!Mode::Freehand.fills() && !Mode::Polygon.fills());
+    }
+
+    /// With the Fill swatch set to No fill, a closed Polygon Fill paints nothing and says so; the
+    /// swatch's colour is not poured in its place.
+    #[test]
+    fn a_fill_mode_with_no_fill_paints_nothing_and_says_so() {
+        let mut app = app();
+        app.lasso_mode = Mode::FillPolygon;
+        app.s.style.use_fill = false;
+        let before = app.s.visible_elements().len();
+        let revision = app.s.revision;
+        for (x, y) in [(400.0, 300.0), (500.0, 300.0), (500.0, 360.0), (400.0, 360.0)] {
+            click(&mut app, Vec2::new(x, y), XF, false, false);
+        }
+        click(&mut app, Vec2::new(401.0, 301.0), XF, false, false);
+        assert_eq!(app.s.visible_elements().len(), before, "nothing was filled");
+        assert_eq!(app.s.revision, revision, "no edit was made");
+        assert!(app.status.as_ref().is_some_and(|s| s.error && s.text.contains("No fill")), "{:?}", app.status.as_ref().map(|s| &s.text));
+    }
+
+    /// Closes a Polygon Fill loop round the square (400, 300)..(500, 360).
+    fn close_fill_square(app: &mut App) {
+        for (x, y) in [(400.0, 300.0), (500.0, 300.0), (500.0, 360.0), (400.0, 360.0)] {
+            click(app, Vec2::new(x, y), XF, false, false);
+        }
+        click(app, Vec2::new(401.0, 301.0), XF, false, false);
+    }
+
+    /// The No fill refusal does not outlive the retry: once the swatch is on again and a fill
+    /// paints, the status no longer says nothing was filled.
+    #[test]
+    fn a_refusal_is_cleared_by_the_next_fill_that_paints() {
+        let mut app = app();
+        app.lasso_mode = Mode::FillPolygon;
+        app.s.style.use_fill = false;
+        close_fill_square(&mut app);
+        assert!(app.status.as_ref().is_some_and(|s| s.error), "the refusal is shown");
+
+        app.s.style.use_fill = true;
+        let before = app.s.visible_elements().len();
+        close_fill_square(&mut app);
+        assert!(app.s.visible_elements().len() > before, "the retry paints");
+        assert!(!app.status.as_ref().is_some_and(|s| s.error), "{:?}", app.status.as_ref().map(|s| &s.text));
+    }
+
+    /// The Lasso options' accessibility tree: the Fill swatch says No fill as its value, Lock
+    /// fill is a checkbox, both Fill modes are named buttons with the current one selected, and
+    /// Tab reaches the swatch (its focus ring is drawn from that focus).
+    #[test]
+    fn lasso_options_expose_no_fill_lock_and_modes_to_assistive_technology() {
+        use egui::accesskit::Role;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = app();
+        app.lasso_mode = Mode::FillPolygon;
+        app.s.style.use_fill = false;
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 480.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| props(app, ui));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.expect("the accessibility tree")
+        };
+        let tree = frame(&mut app, Vec::new());
+        let node = |label: &str| tree.nodes.iter().find(|(_, n)| n.label() == Some(label)).unwrap_or_else(|| panic!("no node named {label}: {:?}", tree.nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
+        let (swatch_id, swatch) = node("Fill colour");
+        assert_eq!(swatch.role(), Role::ColorWell);
+        assert_eq!(swatch.value(), Some("No fill"));
+        assert_eq!(node("Lock fill").1.role(), Role::CheckBox);
+        assert_eq!(node("Lasso Fill").1.role(), Role::Button);
+        let (_, polygon_fill) = node("Polygon Fill");
+        assert_eq!(polygon_fill.role(), Role::Button);
+        assert_eq!(polygon_fill.toggled(), Some(egui::accesskit::Toggled::True), "the current mode is selected");
+        assert_eq!(node("Lasso Fill").1.toggled(), Some(egui::accesskit::Toggled::False));
+        let swatch_id = *swatch_id;
+        // Tab from no focus lands on the first control, the Fill swatch.
+        let tab = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let tree = frame(&mut app, vec![tab]);
+        let tree = if tree.focus == swatch_id { tree } else { frame(&mut app, Vec::new()) };
+        assert_eq!(tree.focus, swatch_id, "Tab focuses the Fill swatch");
     }
 }

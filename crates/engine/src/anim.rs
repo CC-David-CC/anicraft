@@ -437,7 +437,7 @@ pub fn export(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
             webp_file(w, h, plays, !background || padded, bg, &list)?
         }
     };
-    crate::vfs::write(&path, &bytes)?;
+    crate::vfs::write_staged(&path, &bytes)?;
     Ok(cut.noted(json!({
         "written": path.display().to_string(),
         "frames": n,

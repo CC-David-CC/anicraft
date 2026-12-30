@@ -306,7 +306,7 @@ impl MenuKeys {
         let engaged = !matches!(at, At::Elsewhere);
         self.settle(ctx, engaged);
         let tap = self.alt_tap(ctx);
-        let f10 = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F10));
+        let f10 = ctx.input_mut(|i| !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::F10));
         if tap || f10 {
             if engaged || self.open_top(ctx).is_some() {
                 self.leave(ctx);
@@ -444,6 +444,7 @@ impl MenuKeys {
 }
 
 pub(crate) fn enabled(app: &App, id: &str) -> bool {
+    if app.stagger.is_some() { return false; }
     if app.s.array_preview_active() {
         return crate::array_panel::history_action(id).is_some_and(|redo| app.array_panel.can_step(redo));
     }
@@ -452,6 +453,7 @@ pub(crate) fn enabled(app: &App, id: &str) -> bool {
         return on;
     }
     match id {
+        "file.import" => app.s.active_layer().is_some_and(|layer| !layer.locked && !app.s.timeline().locked_by_folder(layer.id)),
         "edit.undo" => app.s.can_undo(),
         "edit.redo" => app.s.can_redo(),
         "edit.delete" | "edit.duplicate" | "modify.convert_to_symbol" | "modify.convert_to_bitmap" | "modify.break_apart" | "arrange.bring_to_front" | "arrange.send_to_back" => !app.s.selection.is_empty(),
@@ -464,6 +466,7 @@ pub(crate) fn enabled(app: &App, id: &str) -> bool {
         // Envelope and Distort bend shapes and drawing objects (ADR 0080, 0142).
         "modify.distort" => selected_shape(app, |sh| sh.warp.is_none()),
         // The timeline and symbol commands of ADR 0140: what each has to act on.
+        crate::stagger_ui::COMMAND => crate::stagger_ui::enabled(app),
         "timeline.reverse_frames" => crate::timeline::has_frame_ops(app, false),
         "timeline.convert_to_frame_by_frame" => crate::timeline::has_frame_ops(app, true),
         "modify.distribute_to_keyframes" => app.s.selection.len() > 1,
@@ -498,7 +501,12 @@ pub(crate) fn enabled(app: &App, id: &str) -> bool {
         "tween.clear_hints" => app.s.active_layer().and_then(|l| l.hint_tween_at(app.s.frame).and_then(|(i, _)| l.keyframes.get(i))).is_some_and(|k| !k.hints.is_empty()),
         // With no frame selection it removes the frame at the playhead on every layer.
         "timeline.remove_frame" if app.frame_sel.is_none() => app.s.timeline().layers.iter().any(|l| l.end_frame() > app.s.frame),
-        "timeline.remove_frame" | "timeline.create_tween" | "timeline.create_shape_tween" => app.s.active_layer().is_some_and(|l| l.keyframe_at(app.s.frame).is_some()),
+        "timeline.remove_frame" => app.s.active_layer().is_some_and(|l| l.keyframe_at(app.s.frame).is_some()),
+        "timeline.create_tween" | "timeline.create_shape_tween" => crate::timeline::range_params(app).is_some() || app.s.active_layer().is_some_and(|l| l.keyframe_at(app.s.frame).is_some()),
+        "timeline.remove_tween" => match app.frame_sel {
+            Some(sel) => sel.has_tweens(&app.s.timeline().layers),
+            None => app.s.active_layer().and_then(|l| l.keyframe_at(app.s.frame)).is_some_and(|k| k.tween.is_some() || k.motion.is_some()),
+        },
         _ => true,
     }
 }
@@ -533,6 +541,10 @@ fn item(app: &mut App, ui: &mut egui::Ui, spec: &CommandSpec) {
         "edit.undo" => app.s.undo_label().map_or_else(|| crate::i18n::t_cmd(spec.id, spec.label).to_string(), |l| tr!("Undo {action}", action = crate::i18n::t_dyn(l))),
         _ => crate::i18n::t_cmd(spec.id, spec.label).to_string(),
     };
+    labeled_item(app, ui, spec, label);
+}
+
+fn labeled_item(app: &mut App, ui: &mut egui::Ui, spec: &CommandSpec, label: String) {
     // Settings show whether they are on, as check items do.
     let on = checked(app, spec.id);
     let name = label.clone();
@@ -578,11 +590,16 @@ fn pressed(ui: &egui::Ui) {
     });
 }
 
-/// A registry command as a menu item (label and shortcut from the registry); used by context
-/// menus so every surface shows the same names and keys.
+/// Context menus need the verb that the Insert menu supplies in its title.
 pub fn cmd_item(app: &mut App, ui: &mut egui::Ui, id: &str) {
     if let Some(spec) = anicraft_engine::find_command(id) {
-        item(app, ui, &spec);
+        let label = match id {
+            "timeline.insert_frame" => tr!("Insert Frame"),
+            "timeline.insert_keyframe" => tr!("Insert Keyframe"),
+            "timeline.insert_blank_keyframe" => tr!("Insert Blank Keyframe"),
+            _ => return item(app, ui, &spec),
+        };
+        labeled_item(app, ui, &spec, label.to_string());
     }
 }
 
@@ -687,10 +704,17 @@ pub(crate) fn menu_contents(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &
                 crate::tabs::quit(app);
             }
         }
-        "Edit" if platform::OS != Os::Mac => {
+        "Edit" => {
+            if platform::OS != Os::Mac {
+                ui.separator();
+                if ui_item(ui, tr!("Preferences…"), "Ctrl+U", None) {
+                    app.open_prefs();
+                }
+            }
             ui.separator();
-            if ui_item(ui, tr!("Preferences…"), "Ctrl+U", None) {
-                app.open_prefs();
+            // Next to Preferences, where Animate users look for it (and where the guide points).
+            if ui_item(ui, tr!("Keyboard Shortcuts"), "Ctrl+Alt+Shift+K", None) {
+                app.show_shortcuts = true;
             }
         }
         "View" => {
@@ -851,9 +875,6 @@ pub(crate) fn menu_contents(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &
             }
             if ui_item(ui, tr!("Command Palette…"), "Ctrl+K", None) {
                 app.palette = Some(crate::dialogs::Palette::default());
-            }
-            if ui_item(ui, tr!("Keyboard Shortcuts"), "Ctrl+Alt+Shift+K", None) {
-                app.show_shortcuts = true;
             }
             ui.separator();
             // (The web build has no folders to show.)

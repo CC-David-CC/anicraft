@@ -9,10 +9,11 @@
 //! run between and inside exports and counts frames for the progress view. One [`Report`] says
 //! what each format wrote, skipped or left out.
 
+use crate::cmds_file::sequence_files;
 use crate::params::*;
 use crate::{CommandSpec, EngineError, Result, Session};
 use anicraft_doc::Document;
-use anicraft_doc::publish::{FrameRange, MAX_OUTPUT_CHARS, MAX_PUBLISH_SCALE, MAX_TITLE_CHARS, PublishFormat, PublishProfile};
+use anicraft_doc::publish::{FrameRange, MAX_OUTPUT_CHARS, MAX_PUBLISH_SCALE, MAX_TITLE_CHARS, PublishFormat, PublishProfile, VideoContainer};
 use serde_json::{Map, Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -34,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Publish Settings",
             menu: "",
             shortcut: None,
-            params: "{profile? (a whole profile, as publish.settings_get returns it), format? (html | gif | apng | webp | video | lottie | sprite_sheet | png_sequence | png | svg | audio), enabled?, output? (relative to the document's folder; {name} is the document's name), and that format's options: title, sound, fit (html); from, to, scale, loop (gif); from, to, scale, loop (true, false or how many times it plays; 0: forever), background (apng, webp); from, to, scale, audio (video); from, to, background (lottie); from, to, scale, columns, padding, background (sprite_sheet); from, to, scale, background (png_sequence); frame, scale, background (png); frame (svg); from, to, rate, bits (audio). from/to/frame are movie frames, null for the movie's ends}",
+            params: "{profile? (a whole profile, as publish.settings_get returns it), format? (html | gif | apng | webp | video | lottie | sprite_sheet | png_sequence | png | svg | audio), enabled?, output? (relative to the document's folder; {name} is the document's name), and that format's options: title, sound, fit (html); from, to, scale, loop (gif); from, to, scale, loop (true, false or how many times it plays; 0: forever), background (apng, webp); from, to, scale, audio, and the encoder settings crf, max_bitrate, keyframe_interval, h264_profile, pixel_format (video; null puts an encoder setting back to its default); from, to, background (lottie); from, to, scale, columns, padding, background (sprite_sheet); from, to, scale, background (png_sequence); frame, scale, background (png); frame (svg); from, to, rate, bits (audio). from/to/frame are movie frames, null for the movie's ends}",
             mutates: true,
             run: settings_set,
         },
@@ -59,6 +60,8 @@ pub struct Control {
     cancel: AtomicBool,
     done: AtomicU64,
     total: AtomicU64,
+    #[cfg(test)]
+    cancel_at: AtomicU64,
 }
 
 impl Control {
@@ -78,10 +81,24 @@ impl Control {
     }
 }
 
+#[cfg(test)]
+impl Control {
+    /// Presses Cancel once an export has made `frames` frames: a cancel that arrives partway.
+    pub(crate) fn cancel_at(&self, frames: u64) {
+        self.cancel_at.store(frames, Ordering::Relaxed);
+    }
+}
+
 /// An export made `frames` more frames: counts them, and stops it when Publish was cancelled.
 pub(crate) fn tick(job: Option<&Control>, frames: u64) -> Result<()> {
     let Some(j) = job else { return Ok(()) };
     j.done.fetch_add(frames, Ordering::Relaxed);
+    #[cfg(test)]
+    if let at @ 1.. = j.cancel_at.load(Ordering::Relaxed)
+        && j.done.load(Ordering::Relaxed) >= at
+    {
+        j.cancel();
+    }
     if j.cancelled() { Err(EngineError::Cancelled) } else { Ok(()) }
 }
 
@@ -150,8 +167,10 @@ pub struct Step {
     pub format: PublishFormat,
     pub command: &'static str,
     pub params: Value,
-    /// The files (or, for the PNG sequence, the folder) it writes.
+    /// The outputs as the settings name them: the files, or for the PNG sequence its folder.
     pub outputs: Vec<PathBuf>,
+    /// The files it writes, one each: `outputs`, or for the PNG sequence every frame's file.
+    pub files: Vec<PathBuf>,
     /// The scene the export runs in (one-frame formats), and frames it makes (0: not counted).
     pub scene: usize,
     pub frames: u64,
@@ -182,12 +201,20 @@ pub fn plan(doc: &Document, path: Option<&Path>, only: Option<&[PublishFormat]>)
     };
     let last = doc.frame_count().saturating_sub(1);
     let mut steps: Vec<Step> = Vec::new();
+    // The files earlier formats write, by name and by identity, for the clash check below.
+    let mut seen_names: std::collections::HashMap<String, PublishFormat> = std::collections::HashMap::new();
+    let mut seen_files: std::collections::HashMap<crate::vfs::IdentityKey, PublishFormat> = std::collections::HashMap::new();
     for f in formats {
         let rel = resolve(f, prof.target(f).1, &name).map_err(|e| format!("{}: {e}", f.label()))?;
         let out = dir.join(&rel);
         let path_s = out.display().to_string();
         let mut p = Map::new();
         let (mut scene, mut skip) = (0, None);
+        // A PNG sequence's frames, each file named (its output is the folder they go in).
+        let frame_files = match f {
+            PublishFormat::PngSequence => sequence_files(&out, "png", doc.frame_count(), prof.png_sequence.range.from, prof.png_sequence.range.to),
+            _ => Vec::new(),
+        };
         let (command, frames, outputs) = match f {
             PublishFormat::Html => {
                 let h = &prof.html;
@@ -221,8 +248,12 @@ pub fn plan(doc: &Document, path: Option<&Path>, only: Option<&[PublishFormat]>)
                 let n = range_params(&mut p, v.range, last);
                 p.insert("scale".into(), json!(v.scale));
                 p.insert("audio".into(), json!(v.audio));
+                // Only the settings that are set: the rest stay the encoder's choice.
+                if let Ok(Value::Object(enc)) = serde_json::to_value(v.encoding) {
+                    p.extend(enc);
+                }
                 if crate::vfs::in_memory() {
-                    skip = Some("video is made with ffmpeg, which a web browser can't run".to_string());
+                    skip = Some("video export isn't available in a web browser yet".to_string());
                 }
                 ("file.export_video", n, vec![out])
             }
@@ -280,40 +311,38 @@ pub fn plan(doc: &Document, path: Option<&Path>, only: Option<&[PublishFormat]>)
         p.insert(key.into(), json!(path_s));
         // Publish's own confirmation covers replacing files (`existing`).
         p.insert("confirm".into(), json!(true));
-        // Two formats writing one file would leave only the second (names compared as the
-        // case-insensitive file systems of Windows and macOS see them).
-        let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
-        if let Some(other) = steps.iter().find(|s| s.outputs.iter().any(|o| outputs.iter().any(|n| same(o, n)))) {
-            return Err(format!("{} and {} would both write {}: give one of them another output name", other.format.label(), f.label(), rel.display()));
+        let files = if f == PublishFormat::PngSequence { frame_files } else { outputs.clone() };
+        // Two formats writing one file would leave only the second: a PNG sequence's frames are
+        // compared one by one, and its folder is claimed too (another format's file can't be
+        // the folder). Names compare as the case-insensitive file systems of Windows and macOS
+        // see them; the same file under two names (a hard link, a linked folder) counts too.
+        // A format that won't run here writes nothing, so it neither clashes nor claims.
+        if skip.is_none() {
+            let claimed: Vec<&PathBuf> = outputs.iter().chain(&files).collect();
+            let identities: Vec<Vec<crate::vfs::IdentityKey>> = claimed.iter().map(|file| crate::vfs::identity_keys(file)).collect();
+            for (file, keys) in claimed.iter().zip(&identities) {
+                let other = seen_names.get(&file.to_string_lossy().to_lowercase()).or_else(|| keys.iter().find_map(|k| seen_files.get(k)));
+                if let Some(other) = other {
+                    let clash = file.strip_prefix(&dir).unwrap_or(file);
+                    return Err(format!("{} and {} would both write {}: give one of them another output name", other.label(), f.label(), clash.display()));
+                }
+            }
+            for (file, keys) in claimed.iter().zip(identities) {
+                seen_names.insert(file.to_string_lossy().to_lowercase(), f);
+                for k in keys {
+                    seen_files.insert(k, f);
+                }
+            }
         }
-        steps.push(Step { format: f, command, params: Value::Object(p), outputs, scene, frames, skip });
+        steps.push(Step { format: f, command, params: Value::Object(p), outputs, files, scene, frames, skip });
     }
     Ok(steps)
 }
 
-/// Files already there that publishing `steps` would replace (a PNG sequence's folder when it
-/// holds exported frames), leaving out those this session published itself.
+/// Files already there that publishing `steps` would replace, leaving out those this session
+/// published itself. Each file the steps write is asked about by name: a folder is never listed.
 pub fn existing(s: &Session, steps: &[Step]) -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    for st in steps.iter().filter(|st| st.skip.is_none()) {
-        for o in &st.outputs {
-            if s.published.contains(o) {
-                continue;
-            }
-            let there = if st.format == PublishFormat::PngSequence {
-                crate::vfs::list(o, 10_000).iter().any(|e| {
-                    let n = e.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-                    n.starts_with("frame_") && n.ends_with(".png")
-                })
-            } else {
-                crate::vfs::exists(o)
-            };
-            if there {
-                v.push(o.clone());
-            }
-        }
-    }
-    v
+    steps.iter().filter(|st| st.skip.is_none()).flat_map(|st| st.files.iter()).filter(|f| !s.published.contains(*f) && crate::vfs::probe_exists(f) != Some(false)).cloned().collect()
 }
 
 /// The formats `file.publish` params name, if they name any.
@@ -366,17 +395,29 @@ pub struct Outcome {
     /// The exporter's report of what it approximated or left out (HTML, Lottie), or why the
     /// format was skipped, failed or stopped.
     pub message: String,
+    /// Whether the exporter left artwork out of a frame (`left_out` in its result): the picture
+    /// is partial.
+    pub left_out: bool,
+    /// The exporter's `warning`, when it gave one (artwork left out, see [`crate::left_out`]).
+    pub warning: String,
 }
 
 impl Outcome {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "format": self.format.key(),
             "label": self.format.label(),
             "status": self.status.key(),
             "files": self.files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>(),
             "message": self.message,
-        })
+        });
+        if self.left_out {
+            v["left_out"] = json!(true);
+        }
+        if !self.warning.is_empty() {
+            v["warning"] = json!(self.warning);
+        }
+        v
     }
 }
 
@@ -393,19 +434,31 @@ impl Report {
     pub fn files(&self) -> Vec<PathBuf> {
         self.outcomes.iter().flat_map(|o| o.files.iter().cloned()).collect()
     }
+    /// Whether a format failed or the run was cancelled: the publish did not finish what it was
+    /// asked. Skipped formats don't count (they were off, or can't be made here).
+    pub fn failed(&self) -> bool {
+        self.count(Status::Failed) > 0 || self.count(Status::Cancelled) > 0
+    }
     /// One sentence per format with something to say (left out, skipped, failed), in order.
     pub fn summary(&self) -> String {
         self.outcomes
             .iter()
-            .filter(|o| !o.message.is_empty())
-            .map(|o| {
-                let m = o.message.trim_end_matches('.');
-                match o.status {
-                    Status::Published => format!("{}: {m}.", o.format.label()),
-                    Status::Skipped => format!("{} skipped: {m}.", o.format.label()),
-                    Status::Failed => format!("{} failed: {m}.", o.format.label()),
-                    Status::Cancelled => format!("{}: {m}.", o.format.label()),
+            .flat_map(|o| {
+                let label = o.format.label();
+                let mut sentences = Vec::new();
+                if !o.message.is_empty() {
+                    let m = o.message.trim_end_matches('.');
+                    sentences.push(match o.status {
+                        Status::Published => format!("{label}: {m}."),
+                        Status::Skipped => format!("{label} skipped: {m}."),
+                        Status::Failed => format!("{label} failed: {m}."),
+                        Status::Cancelled => format!("{label}: {m}."),
+                    });
                 }
+                if !o.warning.is_empty() && o.warning != o.message {
+                    sentences.push(format!("{label}: {}.", o.warning.trim_end_matches('.')));
+                }
+                sentences
             })
             .collect::<Vec<_>>()
             .join(" ")
@@ -461,7 +514,7 @@ impl Publisher {
     }
 
     fn run(&mut self, st: &Step) -> Outcome {
-        let mut out = Outcome { format: st.format, status: Status::Published, files: Vec::new(), message: String::new() };
+        let mut out = Outcome { format: st.format, status: Status::Published, files: Vec::new(), message: String::new(), left_out: false, warning: String::new() };
         if self.control.cancelled() {
             out.status = Status::Cancelled;
             out.message = "not published (cancelled)".into();
@@ -470,6 +523,13 @@ impl Publisher {
         if let Some(why) = &st.skip {
             out.status = Status::Skipped;
             out.message.clone_from(why);
+            return out;
+        }
+        // The format's export is run here, not through `execute`, so the document guard runs
+        // for it too: a format that would write the document fails, the others still run.
+        if let Err(e) = crate::confirm::document_guard(&self.s, st.command, &st.params) {
+            out.status = Status::Failed;
+            out.message = e.to_string();
             return out;
         }
         self.control.begin(st.frames);
@@ -490,8 +550,10 @@ impl Publisher {
         let result = crate::find_command(st.command).ok_or_else(|| EngineError::UnknownCommand(st.command.into())).and_then(|spec| (spec.run)(&mut self.s, &st.params));
         match result {
             Ok(v) => {
-                out.files.clone_from(&st.outputs);
+                out.files.clone_from(&st.files);
                 out.message = v.get("report").and_then(Value::as_str).unwrap_or("").to_string();
+                out.left_out = v.get("left_out").and_then(Value::as_bool).unwrap_or(false);
+                out.warning = v.get("warning").and_then(Value::as_str).unwrap_or("").to_string();
             }
             Err(EngineError::Cancelled) => {
                 out.status = Status::Cancelled;
@@ -525,7 +587,16 @@ fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     job.run_all();
     let report = job.report();
     s.published.extend(report.files());
-    Ok(report.to_json())
+    let v = report.to_json();
+    if report.failed() {
+        // The caller gets the whole report with the error, so it can show each format's files
+        // and messages, and a script or agent sees the failure.
+        let what = if report.count(Status::Failed) > 0 { "publish failed" } else { "publish was cancelled" };
+        let summary = report.summary();
+        let message = if summary.is_empty() { what.to_string() } else { format!("{what}: {summary}") };
+        return Err(EngineError::PublishFailed { message, report: Box::new(v) });
+    }
+    Ok(v)
 }
 
 // ----- the settings commands -------------------------------------------------------------------
@@ -563,7 +634,7 @@ fn option_keys(f: PublishFormat) -> &'static [&'static str] {
         PublishFormat::Html => &["title", "sound", "fit"],
         PublishFormat::Gif => &["from", "to", "scale", "loop"],
         PublishFormat::Apng | PublishFormat::Webp => &["from", "to", "scale", "loop", "background"],
-        PublishFormat::Video => &["from", "to", "scale", "audio"],
+        PublishFormat::Video => &["from", "to", "scale", "audio", "crf", "max_bitrate", "keyframe_interval", "h264_profile", "pixel_format"],
         PublishFormat::Lottie => &["from", "to", "background"],
         PublishFormat::SpriteSheet => &["from", "to", "scale", "columns", "padding", "background"],
         PublishFormat::PngSequence => &["from", "to", "scale", "background"],
@@ -572,6 +643,9 @@ fn option_keys(f: PublishFormat) -> &'static [&'static str] {
         PublishFormat::Audio => &["from", "to", "rate", "bits"],
     }
 }
+
+/// The video options that are encoder settings (#752).
+const ENCODING_KEYS: [&str; 5] = ["crf", "max_bitrate", "keyframe_interval", "h264_profile", "pixel_format"];
 
 /// A movie-frame param: absent (unchanged), null (the movie's end) or a frame.
 fn opt_end(p: &Value, key: &str) -> Result<Option<Option<u32>>> {
@@ -614,8 +688,9 @@ fn set_bool(v: &mut bool, p: &Value, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Changes format `f`'s switch, output and options from `p`.
-fn apply(prof: &mut PublishProfile, f: PublishFormat, p: &Value) -> Result<()> {
+/// Changes format `f`'s switch, output and options from `p`, for a document named `name`
+/// (unknown while it is unsaved).
+fn apply(prof: &mut PublishProfile, f: PublishFormat, p: &Value, name: Option<&str>) -> Result<()> {
     if let Some(obj) = p.as_object() {
         let known = option_keys(f);
         if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "format" | "enabled" | "output" | "confirm") && !known.contains(&k.as_str())) {
@@ -664,6 +739,16 @@ fn apply(prof: &mut PublishProfile, f: PublishFormat, p: &Value) -> Result<()> {
             set_range(&mut v.range, p)?;
             set_scale(&mut v.scale, p)?;
             set_bool(&mut v.audio, p, "audio")?;
+            // A setting asked for now must fit, alone and with the others, for the kind of file
+            // Publish will write. A problem about settings this request leaves alone (a profile
+            // kept after the output was renamed to WebM) is left for Publish Settings and
+            // Publish to report, and doesn't block other changes.
+            v.encoding = crate::video::encoding_params(p, v.encoding)?;
+            let container = VideoContainer::of_output(&v.output, name);
+            let asked: Vec<&str> = ENCODING_KEYS.iter().copied().filter(|k| p.get(*k).is_some()).collect();
+            if let Some(why) = v.encoding.problems(container).into_iter().find(|why| why.keys().iter().any(|k| asked.contains(k))) {
+                return Err(EngineError::Param(format!("Video: {}", why.message())));
+            }
         }
         PublishFormat::Lottie => {
             set_range(&mut prof.lottie.range, p)?;
@@ -733,7 +818,8 @@ fn settings_set(s: &mut Session, p: &Value) -> Result<Value> {
     match opt_str(p, "format")? {
         Some(k) => {
             let f = PublishFormat::from_key(k).ok_or_else(|| EngineError::Param(format!("unknown format '{k}' (html, gif, apng, webp, video, lottie, sprite_sheet, png_sequence, png, svg or audio)")))?;
-            apply(&mut prof, f, p)?;
+            let name = base(s.path.as_deref()).ok().map(|(_, n)| n);
+            apply(&mut prof, f, p, name.as_deref())?;
         }
         None if p.get("profile").is_none_or(Value::is_null) && p.as_object().is_some_and(|o| o.keys().any(|k| k != "confirm" && k != "profile")) => {
             return Err(EngineError::Param("name the 'format' to change, or pass a whole 'profile'".into()));

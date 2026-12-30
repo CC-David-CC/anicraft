@@ -69,6 +69,7 @@ doc_view! { app;
     tl_collapsed: HashSet<LayerId> = HashSet::new(),
     timeline_focus: bool = false,
     frame_sel: Option<crate::timeline::FrameSel> = None,
+    restored_stagger: Option<anicraft_engine::StateId> = None,
     library_sel: Option<LibraryItem> = None,
     library: crate::library::LibraryView = Default::default(),
     explorer: crate::movie_explorer::ExplorerView = Default::default(),
@@ -285,6 +286,30 @@ pub fn finish_all(app: &mut App, clean: bool) {
     }
 }
 
+/// Release the writers after a graphics checkpoint. Clean tabs still get the ordinary
+/// cleanup, while dirty tabs and the active tab's deferred ink keep their recovery copies.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn finish_graphics_checkpoints(app: &mut App) {
+    let finish = |session: &Session, saver: &mut DocSaver, has_ink| {
+        if session.is_dirty() || has_ink {
+            saver.release_checkpoint();
+        } else {
+            saver.finish(session, true);
+        }
+    };
+    finish(&app.s, &mut app.recovery.doc, !app.ink.is_empty());
+    for parked in app.tabs.slots.iter_mut().filter_map(|slot| slot.parked.as_mut()) {
+        finish(&parked.s, &mut parked.saver, false);
+    }
+}
+
+/// Parked documents followed by the active one, which should be opened last on restart.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn graphics_sessions(app: &App) -> impl Iterator<Item = (&Session, &DocSaver)> {
+    app.tabs.slots.iter().filter_map(|slot| slot.parked.as_ref()).map(|p| (&p.s, &p.saver))
+        .chain(std::iter::once((&app.s, &app.recovery.doc)))
+}
+
 /// Why another document can't be shown right now, if it can't: something is open that belongs
 /// to this one and has to be finished first.
 fn busy(app: &App) -> Option<&'static str> {
@@ -317,6 +342,7 @@ fn settle(app: &mut App) {
     }
     app.drag = Drag::None;
     app.lasso.clear();
+    app.move_ghost = None;
     app.tl_drag = crate::timeline::TlDrag::None;
     app.tl_layer_drag = None;
     app.me_drag = None;
@@ -349,6 +375,7 @@ fn settle(app: &mut App) {
 fn arrived(app: &mut App) {
     app.new_symbol = None;
     app.stage_cache.forget_document();
+    app.frame_picker.forget_document();
     app.array_panel.discard_draft();
     app.last_revision = 0;
     app.heard = None;
@@ -592,11 +619,6 @@ pub fn close_active(app: &mut App) {
     close(app, ids);
 }
 
-pub fn close_others(app: &mut App, keep: u64) {
-    let ids = infos(app).into_iter().map(|t| t.id).filter(|id| *id != keep).collect();
-    close(app, ids);
-}
-
 pub fn close_all(app: &mut App) {
     let ids = infos(app).into_iter().map(|t| t.id).collect();
     close(app, ids);
@@ -661,6 +683,46 @@ fn save_shown(app: &mut App) {
     }
 }
 
+/// Per frame, for the documents put aside: collects their finished copies, and schedules their
+/// copies as the shown document's are, so a failed copy is written again while its tab is still
+/// inactive. A new failure is named in the status bar; the tab is not shown. Nothing is
+/// scheduled with autosave off, so the copies stay as they were.
+pub(crate) fn tend_parked(app: &mut App, ctx: &egui::Context, now: web_time::Instant) {
+    let autosave_on = app.prefs.autosave;
+    let mut failures = Vec::new();
+    let mut adopted = Vec::new();
+    let mut awaiting = false;
+    let mut wake: Option<std::time::Duration> = None;
+    for slot in app.tabs.slots.iter_mut() {
+        let Some(p) = slot.parked.as_deref_mut() else { continue };
+        let found = p.saver.absorb(now);
+        if let Some(error) = found.new_failure {
+            failures.push((name_of(slot.untitled, &p.s), error));
+        }
+        adopted.extend(found.adopted);
+        if autosave_on {
+            let due_in = p.saver.schedule(&p.s, &app.prefs, now);
+            wake = match (wake, due_in) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        awaiting |= p.saver.awaiting();
+    }
+    for old in adopted {
+        crate::autosave::drop_adopted(app, &old);
+    }
+    for (name, error) in failures {
+        app.status_err(tr!("Autosave of {name} failed: {error}. Open it and save your work to be safe; AniCraft will keep trying.", name = name, error = error));
+    }
+    if awaiting {
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    if let Some(wake) = wake {
+        ctx.request_repaint_after(wake);
+    }
+}
+
 /// Per frame: moves a close on. Tabs without unsaved changes close at once; one with changes
 /// is shown and asked about; after Save, the flow waits for the save (and its Save As) and
 /// goes on, or stops when the save was cancelled or failed. When every document of a quit is
@@ -690,6 +752,10 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         }
         let Some(&id) = flow.ids.first() else {
             if flow.quit {
+                // All versions have a final decision. A late device loss must not turn
+                // this ordinary quit into a restart with discarded work.
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::gpu_watch::accept_quit(app);
                 app.allow_close = true;
                 ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
             }
@@ -734,7 +800,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
 }
 
 /// Moves the tab at `from` to `to` in the bar; the shown document stays shown.
-fn move_tab(app: &mut App, from: usize, to: usize) {
+pub(super) fn move_tab(app: &mut App, from: usize, to: usize) {
     let n = app.tabs.len();
     if from == to || from >= n || to >= n {
         return;
@@ -748,13 +814,18 @@ fn move_tab(app: &mut App, from: usize, to: usize) {
 }
 
 /// What the bar asks for this frame.
-enum Act {
+pub(crate) enum Act {
     Show(u64),
-    Close(u64),
-    CloseOthers(u64),
-    CloseAll,
+    Close(Vec<u64>),
     Reveal(PathBuf),
-    Move(usize, usize),
+    Move { dragged: u64, neighbor: u64 },
+}
+
+impl Act {
+    // The bar is drawn before these actions run. Later arrivals aren't part of this request.
+    fn close_group(tabs: &[TabInfo], keep: Option<u64>) -> Self {
+        Self::Close(tabs.iter().map(|tab| tab.id).filter(|&id| Some(id) != keep).collect())
+    }
 }
 
 /// `name` in one line no wider than `width`, cut with an ellipsis.
@@ -786,7 +857,7 @@ const TAG_GAP: f32 = 6.0;
 /// The document tabs, above the edit bar: one per open document, with a dot while it has
 /// unsaved changes and a button to close it. Click shows a document, middle click closes it,
 /// a drag moves the tab, right-click has Close, Close Others, Close All and where the file is.
-pub fn bar(app: &mut App, ui: &mut egui::Ui) {
+pub(crate) fn bar(app: &mut App, ui: &mut egui::Ui) -> Vec<Act> {
     let tabs = infos(app);
     let full = ui.max_rect();
     let mut acts: Vec<Act> = Vec::new();
@@ -878,7 +949,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
             }
             // What it does.
             if close.clicked() || resp.clicked_by(egui::PointerButton::Middle) {
-                acts.push(Act::Close(t.id));
+                acts.push(Act::Close(vec![t.id]));
             } else if resp.clicked() {
                 acts.push(Act::Show(t.id));
             }
@@ -903,13 +974,13 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
                     hit
                 };
                 if item(ui, true, tr!("Close")) {
-                    acts.push(Act::Close(t.id));
+                    acts.push(Act::Close(vec![t.id]));
                 }
                 if item(ui, tabs.len() > 1, tr!("Close Others")) {
-                    acts.push(Act::CloseOthers(t.id));
+                    acts.push(Act::close_group(&tabs, Some(t.id)));
                 }
                 if item(ui, true, tr!("Close All")) {
-                    acts.push(Act::CloseAll);
+                    acts.push(Act::close_group(&tabs, None));
                 }
                 ui.separator();
                 // Only a file that is somewhere can be shown there.
@@ -927,23 +998,32 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
             } else if let (Some(at), Some(from)) = (pointer, tabs.iter().position(|t| t.id == id)) {
                 let mid = |i: usize| rects.get(i).map(|(_, r): &(u64, Rect)| r.center().x);
                 if from > 0 && mid(from - 1).is_some_and(|m| at.x < m) {
-                    acts.push(Act::Move(from, from - 1));
+                    acts.push(Act::Move { dragged: id, neighbor: tabs[from - 1].id });
                 } else if mid(from + 1).is_some_and(|m| at.x > m) {
-                    acts.push(Act::Move(from, from + 1));
+                    acts.push(Act::Move { dragged: id, neighbor: tabs[from + 1].id });
                 }
             }
         }
     });
     app.tabs.rects = rects;
+    acts
+}
+
+pub(crate) fn apply_bar_actions(app: &mut App, ctx: &egui::Context, acts: Vec<Act>) {
+    if !acts.is_empty() {
+        ctx.request_repaint();
+    }
     for act in acts {
         match act {
             Act::Show(id) => {
                 activate_id(app, id);
             }
-            Act::Close(id) => close(app, vec![id]),
-            Act::CloseOthers(id) => close_others(app, id),
-            Act::CloseAll => close_all(app),
-            Act::Move(from, to) => move_tab(app, from, to),
+            Act::Close(ids) => close(app, ids),
+            Act::Move { dragged, neighbor } => {
+                if let (Some(from), Some(to)) = (app.tabs.index_of(dragged), app.tabs.index_of(neighbor)) {
+                    move_tab(app, from, to);
+                }
+            }
             Act::Reveal(path) => match platform::reveal_in_folder(&path) {
                 Ok(()) => app.status_ok(tr!("Shown in your system's file viewer")),
                 Err(e) => app.status_err(e),

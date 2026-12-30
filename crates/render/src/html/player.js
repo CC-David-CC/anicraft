@@ -357,7 +357,11 @@ var AniCraft = (function () {
           if (v) v.groupBegin(faded, dl.groups[faded]);
         }
       }
-      for (const e of L.e) evalElement(M, e, lcx, clip, masks, dl, play, v);
+      // A run of merged raw pieces at one fade fades in one group (eval.rs): it stays open
+      // across those elements and closes at the layer's end or before anything else.
+      const run = { gid: null, mg: null };
+      for (const e of L.e) evalElement(M, e, lcx, clip, masks, dl, play, v, run);
+      endRun(run, dl, v);
       if (faded !== null && v) v.groupEnd(faded, dl.groups[faded]);
       if (v && isMask) {
         v.maskEnd(masks, open === masks);
@@ -366,7 +370,11 @@ var AniCraft = (function () {
     }
     if (v && open !== null) v.clipEnd(open, false);
   }
-  function evalElement(M, e, cx, clip, masks, dl, play, v) {
+  function endRun(run, dl, v) {
+    if (run && run.gid !== null && v) v.groupEnd(run.gid, dl.groups[run.gid]);
+    if (run) { run.gid = null; run.mg = null; }
+  }
+  function evalElement(M, e, cx, clip, masks, dl, play, v, run) {
     let m = e.m || I, fx = e.c || NO_EFFECT, child = null;
     // In the player a symbol instance (and a text field) has its own path, and maybe
     // properties a script set.
@@ -384,14 +392,33 @@ var AniCraft = (function () {
     if (e.tf || e.y === undefined) {
       // Text with filters draws in a group of its own, as a movie clip does (eval.rs, ADR
       // 0099): the group fades at the text's alpha and its items keep the rest of the effect.
-      // (Mask artwork takes neither.)
+      // (Mask artwork takes neither.) A filled, stroked shape below full opacity fades as
+      // one too, as in eval.rs, so its stroke doesn't show the fill through it. The exporter
+      // marks such shapes (and merged raw pieces sharing a run) with an `mg` identity,
+      // decided before the colour effect is rounded for the page.
       const filters = masks === null && Array.isArray(e.fx) && e.fx.length ? e.fx : null;
+      const shapeFade = fx[7] === 0 ? Math.min(Math.max(fx[3], 0), 1) : 1;
+      const fadedShape = !e.tf && !filters && masks === null && e.mg !== undefined && cx.c[7] === 0;
       let color = concat(cx.c, fx), group = cx.group;
       if (filters) {
+        endRun(run, dl, v);
         group = dl.groups.length;
         dl.groups.push({ parent: cx.group, alpha: fx[7] === 0 ? Math.min(Math.max(fx[3], 0), 1) : 1, blend: "normal", clip: clip, filters: filters, margin: e.fm || 0 });
         color = concat(cx.c, fx[7] === 0 ? [fx[0], fx[1], fx[2], 1, fx[4], fx[5], fx[6], 0] : fx);
         if (v) v.groupBegin(group, dl.groups[group]);
+      } else if (fadedShape) {
+        if (e.mg !== undefined && run && run.gid !== null && run.mg === e.mg) {
+          group = run.gid;
+        } else {
+          endRun(run, dl, v);
+          group = dl.groups.length;
+          dl.groups.push({ parent: cx.group, alpha: shapeFade, blend: "normal", clip: clip, filters: null, margin: 0 });
+          if (v) v.groupBegin(group, dl.groups[group]);
+          if (e.mg !== undefined && run) { run.gid = group; run.mg = e.mg; }
+        }
+        color = concat(cx.c, [fx[0], fx[1], fx[2], 1, fx[4], fx[5], fx[6], 0]);
+      } else {
+        endRun(run, dl, v);
       }
       if (e.tf) evalField(e.tf, e.n || "", xf, color, group, clip, masks, dl, child, v);
       else {
@@ -405,8 +432,10 @@ var AniCraft = (function () {
         }
       }
       if (filters && v) v.groupEnd(group, dl.groups[group]);
+      else if (fadedShape && e.mg === undefined && v) v.groupEnd(group, dl.groups[group]);
       return;
     }
+    endRun(run, dl, v);
     const sym = M.symbols[e.y];
     if (!sym) return;
     const len = M.timelines[sym.tl].n;
@@ -416,8 +445,10 @@ var AniCraft = (function () {
     // Outside the player (a button's hit area): movie clips where the timeline has them,
     // buttons on Up.
     else local = sym.kind === CLIP ? e.af || 0 : 0;
-    // Alpha alone fades the instance as one; an alpha offset stays on each item.
-    const fade = fx[7] === 0 ? Math.min(Math.max(fx[3], 0), 1) : 1;
+    // Alpha alone fades the instance as one; an alpha offset, its own or inherited, stays on
+    // each item (eval.rs).
+    const fadeAlone = fx[7] === 0 && cx.c[7] === 0;
+    const fade = fadeAlone ? Math.min(Math.max(fx[3], 0), 1) : 1;
     const blend = e.bl || "normal";
     let color = concat(cx.c, fx), group = cx.group;
     const filters = Array.isArray(e.fx) && e.fx.length ? e.fx : null;
@@ -425,7 +456,7 @@ var AniCraft = (function () {
       group = dl.groups.length;
       // Filters run in the page (filters.js); `margin` is how far they reach (stage pixels).
       dl.groups.push({ parent: cx.group, alpha: fade, blend: blend, clip: clip, filters: filters, margin: filters ? e.fm || 0 : 0 });
-      color = concat(cx.c, fx[7] === 0 ? [fx[0], fx[1], fx[2], 1, fx[4], fx[5], fx[6], 0] : fx);
+      color = concat(cx.c, fadeAlone ? [fx[0], fx[1], fx[2], 1, fx[4], fx[5], fx[6], 0] : fx);
     }
     if (v && group !== cx.group) v.groupBegin(group, dl.groups[group]);
     const inner = { xf: xf, c: color, depth: cx.depth + 1, clip: clip, masks: masks, group: group };
@@ -576,12 +607,15 @@ var AniCraft = (function () {
         return undefined;
     }
   }
+  // AS3 int wraps modulo 2^32 (ir.rs `to_int32`); an Int32Array store is exactly ECMAScript ToInt32.
+  const INT32 = new Int32Array(1);
   function coerce(t, v) {
     switch (t) {
       case "number":
         return +v;
       case "int":
-        return +v >> 0;
+        INT32[0] = +v;
+        return INT32[0];
       case "uint":
         return +v >>> 0;
       case "boolean":
@@ -2032,7 +2066,7 @@ var AniCraft = (function () {
         if (digits[0] === "x" || digits[0] === "X") {
           const hex = digits.slice(1);
           if (!/^[0-9A-Fa-f]+$/.test(hex)) return null;
-          code = parseInt(hex, 16);
+          code = Number.parseInt(hex, 16);
         } else {
           if (!/^[0-9]+$/.test(digits)) return null;
           code = Number(digits);
@@ -2142,7 +2176,7 @@ var AniCraft = (function () {
       } else if (k === "color") {
         const t = rustTrim(v);
         if (/^#[0-9A-Fa-f]{6}$/.test(t)) {
-          const x = parseInt(t.slice(1), 16);
+          const x = Number.parseInt(t.slice(1), 16);
           style.color = [(x >> 16) & 255, (x >> 8) & 255, x & 255];
         }
       } else if (k === "letterspacing") {

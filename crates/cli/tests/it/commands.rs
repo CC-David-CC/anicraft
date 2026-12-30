@@ -302,3 +302,18 @@ fn bench_reports_json_on_stdout() {
     assert_eq!(report["document"]["layers"], 2);
     assert!(report["render_1080p_ms_per_frame"].is_number());
 }
+
+/// An export never replaces the document it came from: not through a hard link of it, even with
+/// `--overwrite` (RFC-0018 rule 1.6).
+#[cfg(unix)]
+#[test]
+fn an_export_onto_a_hard_link_of_its_input_is_refused_and_the_input_kept() {
+    let dir = workdir("hardlink-input");
+    let (doc, alias) = (dir.join("walk.anicraft"), dir.join("preview.png"));
+    ok(&["exec", "--sample", "file.save", &json!({"path": doc.to_str().unwrap()}).to_string()]);
+    let before = std::fs::read(&doc).unwrap();
+    std::fs::hard_link(&doc, &alias).unwrap();
+    let got = invoke(["export", doc.to_str().unwrap(), "--format", "png", "--out", alias.to_str().unwrap(), "--overwrite"]);
+    assert_eq!(got.code, 2, "a usage error, as for the document's own name: {}", got.err);
+    assert_eq!(std::fs::read(&doc).unwrap(), before, "the input is untouched");
+}

@@ -370,31 +370,94 @@ pub(crate) fn positions_param(p: &Value, key: &str) -> Result<Vec<Vec2>> {
         .collect()
 }
 
-/// Every raw shape's anchor at `at` (within [`SNAP`]) on the editable keyframe; shapes whose edge
-/// passes there get an anchor there first.
-fn shared_points(s: &mut Session, at: Vec2) -> Result<Vec<(ElementId, usize)>> {
+/// A merge may simplify one side of a shared edge past a junction (#962).
+/// Stop the moving segment at the first neighbouring anchor in each direction.
+/// Work in stage space, splitting the original path at the same parameter.
+fn split_at_junctions(path: &mut Path, e: &Element, moving: &[usize], anchors: &[(ElementId, Vec2)]) {
+    let mut segments = BTreeSet::new();
+    for &cmd in moving {
+        let (incoming, outgoing) = path.anchor_segments(cmd);
+        segments.extend(incoming.map(|i| (i, true)));
+        segments.extend(outgoing.map(|i| (i, false)));
+    }
+    // Splitting a later segment leaves the earlier command indices valid.
+    for (cmd, incoming) in segments.into_iter().rev() {
+        let Some(local) = rawgeom::segment_cubic(path, cmd) else { continue };
+        let c = rawgeom::transform(&local, &e.transform);
+        let mut bounds = Rect::EMPTY;
+        for p in c {
+            bounds.include(p);
+        }
+        let bounds = bounds.inflate(SNAP);
+        let first = anchors.partition_point(|(_, p)| p.x < bounds.min.x);
+        let mut cut = None;
+        for &(id, p) in &anchors[first..] {
+            if p.x > bounds.max.x {
+                break;
+            }
+            if id == e.id || !bounds.contains(p) || p.distance(c[0]) <= SNAP || p.distance(c[3]) <= SNAP {
+                continue;
+            }
+            let (t, d) = if matches!(path.cmds.get(cmd), Some(PathCmd::LineTo(_))) {
+                let v = c[3] - c[0];
+                let len2 = v.dot(v);
+                if len2 == 0.0 {
+                    continue;
+                }
+                let t = (p - c[0]).dot(v) / len2;
+                (t, p.distance(c[0].lerp(c[3], t)))
+            } else {
+                rawgeom::nearest(&c, p)
+            };
+            if d <= SNAP && t > 0.0 && t < 1.0 && cut.is_none_or(|u| if incoming { t > u } else { t < u }) {
+                cut = Some(t);
+            }
+        }
+        if let Some(t) = cut {
+            path.split_segment(cmd, t);
+        }
+    }
+}
+
+/// Materialise the selected points and their adjacent junctions before recording
+/// any command indices. Later frames of the gesture reuse those indices.
+fn shared_points(s: &mut Session, positions: &[Vec2], anchors: &[(ElementId, Vec2)]) -> Result<Vec<(ElementId, usize)>> {
     let kf = s.editable_keyframe()?;
-    let mut out = Vec::new();
+    let mut out = vec![Vec::new(); positions.len()];
+    let mut count = 0;
     for e in kf.elements.iter_mut() {
         let Some(sh) = mergeable(e) else { continue };
-        if !reach(sh, &e.transform).contains(at) {
+        let bounds = reach(sh, &e.transform);
+        let nearby: Vec<_> = positions.iter().copied().enumerate().filter(|(_, p)| bounds.contains(*p)).collect();
+        if nearby.is_empty() || e.transform.inverse().is_none() {
             continue;
         }
-        let Some(inv) = e.transform.inverse() else { continue };
         let mut path = (*sh.path).clone();
         let len = path.cmds.len();
-        let cmds = rawgeom::anchors_at(&mut path, inv.apply(at), SNAP / e.transform.mean_scale().max(1e-6));
-        if path.cmds.len() != len
+        path.close_explicitly();
+        for &(_, at) in &nearby {
+            let moving = rawgeom::anchors_at_transformed(&mut path, &e.transform, at, SNAP);
+            split_at_junctions(&mut path, e, &moving, anchors);
+        }
+        let before = count;
+        for (cmd, p) in path.editable_anchors() {
+            let stage = e.transform.apply(p);
+            if let Some(&(i, _)) = nearby.iter().find(|(_, q)| stage.distance(*q) <= SNAP) {
+                out[i].push((e.id, cmd));
+                count += 1;
+                if count > MAX_POINTS {
+                    return Err(EngineError::State("too many points to move at once".into()));
+                }
+            }
+        }
+        if count != before
+            && path.cmds.len() != len
             && let ElementKind::Shape(x) = &mut Arc::make_mut(e).kind
         {
             x.path = Arc::new(path);
         }
-        out.extend(cmds.into_iter().map(|c| (e.id, c)));
-        if out.len() > MAX_POINTS {
-            return Err(EngineError::State("too many shapes meet there".into()));
-        }
     }
-    Ok(out)
+    Ok(out.into_iter().flatten().collect())
 }
 
 fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
@@ -409,21 +472,15 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
             activate_layer_at(s, from, slop);
             // The nearest corner or end of a raw shape, then everything that shares it.
             let els = s.visible_elements();
-            let at = els.iter().flat_map(|e| stage_anchors(e)).map(|(_, q)| q).filter(|q| q.distance(from) <= slop).min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)));
+            let mut anchors: Vec<_> = els.iter().flat_map(|e| stage_anchors(e).into_iter().map(move |(_, q)| (e.id, q))).collect();
+            let at =
+                anchors.iter().map(|&(_, q)| q).filter(|q| q.distance(from) <= slop).min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)));
             let at = at.ok_or_else(|| EngineError::State("no corner or end of a raw shape there".into()))?;
-            let mut points = shared_points(s, at)?;
-            // Other selected anchors (the Subselection tool) move by as much.
-            for w in positions_param(p, "with")? {
-                for pt in shared_points(s, w)? {
-                    if !points.contains(&pt) {
-                        points.push(pt);
-                    }
-                }
-                if points.len() > MAX_POINTS {
-                    return Err(EngineError::State("too many points to move at once".into()));
-                }
-            }
-            points
+            // Limit junction searches to the x range of each incident segment.
+            anchors.sort_unstable_by(|a, b| a.1.x.total_cmp(&b.1.x));
+            let mut positions = vec![at];
+            positions.extend(positions_param(p, "with")?);
+            shared_points(s, &positions, &anchors)?
         }
     };
     let els = s.visible_elements();
@@ -461,9 +518,12 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
     if points.iter().any(|(id, _)| !moved.contains(id)) {
         return Err(EngineError::Param("a point to move is not on the active layer at this frame".into()));
     }
-    let ids: Vec<ElementId> = moved.into_iter().collect();
+    let ids: Vec<ElementId> = moved.iter().copied().collect();
+    // Preview and one-step edits use the same placement before planar occlusion.
+    // The original order only keeps newly adjacent source runs from coalescing.
+    merge::place_edited_raw(&mut kf.elements, &moved);
     if merge_after {
-        remerge_in_place(s, &ids)?;
+        remerge_mapped(s, &ids, Some(&els))?;
     }
     Ok(json!({
         "x": target.x, "y": target.y,
@@ -717,7 +777,7 @@ fn marquee_layer(s: &mut Session, r: &Rect, mut picked: Vec<ElementId>, partial:
         // Parts already selected (an earlier marquee, with Shift) stay selected, cut or not.
         let parts: Vec<Part> = idx.iter().filter_map(|&i| existing.get(i)).map(|e| Part::Shape(e.as_ref(), s.selection.contains(here, e.id))).collect();
         let cutter = Path::rect(r.min.x, r.min.y, r.width(), r.height());
-        match merge::remerge_with(s, &parts, Some(&cutter)) {
+        match merge::remerge_for_replace(s, &existing, &idx, &parts, Some(&cutter), None) {
             Some(rm) if !rm.inside.is_empty() => {
                 origin = rm.from.iter().filter_map(|&(piece, part)| idx.get(part).and_then(|&i| existing.get(i)).map(|e| (piece, e.id))).collect();
                 cut = rm.inside.len();
@@ -726,7 +786,7 @@ fn marquee_layer(s: &mut Session, r: &Rect, mut picked: Vec<ElementId>, partial:
                 let mut inside = rm.inside;
                 inside.extend(rm.picked.iter().filter(|id| !inside.contains(id)).copied().collect::<Vec<_>>());
                 picked.extend(inside.iter().copied());
-                merge::replace(s, &idx, rm.out, false)?;
+                merge::replace(s, &idx, rm.piece_runs, rm.out, None)?;
                 inside_all = inside;
             }
             // Only their bounds reached in: nothing of them is under the marquee.
@@ -745,7 +805,7 @@ fn marquee_layer(s: &mut Session, r: &Rect, mut picked: Vec<ElementId>, partial:
 
 /// Required list of `[x, y]` stage positions for `raw.select_area` (at most [`MAX_POINTS`],
 /// finite and within [`MAX_EXTENT`]).
-fn area_points_param(p: &Value, key: &str) -> Result<Vec<Vec2>> {
+pub(crate) fn area_points_param(p: &Value, key: &str) -> Result<Vec<Vec2>> {
     let bad = || EngineError::Param(format!("param '{key}' must be a list of [x, y] pairs"));
     let list = p.get(key).and_then(Value::as_array).ok_or_else(bad)?;
     if list.len() > MAX_POINTS {
@@ -767,7 +827,7 @@ fn area_points_param(p: &Value, key: &str) -> Result<Vec<Vec2>> {
 }
 
 /// Drops consecutive near-identical vertices and any duplicate closing vertex.
-fn clean_loop(raw: &[Vec2]) -> Vec<Vec2> {
+pub(crate) fn clean_loop(raw: &[Vec2]) -> Vec<Vec2> {
     let mut out: Vec<Vec2> = Vec::with_capacity(raw.len());
     for &q in raw {
         if out.last().is_none_or(|p| p.distance(q) > 1e-6) {
@@ -781,7 +841,7 @@ fn clean_loop(raw: &[Vec2]) -> Vec<Vec2> {
 }
 
 /// Whether `pts` has fewer than 3 distinct points or all points are collinear (zero enclosed area).
-fn loop_is_degenerate(pts: &[Vec2]) -> bool {
+pub(crate) fn loop_is_degenerate(pts: &[Vec2]) -> bool {
     let Some(&a) = pts.first() else { return true };
     if pts.len() < 3 {
         return true;
@@ -1025,7 +1085,7 @@ fn lasso_layer(s: &mut Session, cutter: &Path, mut picked: Vec<ElementId>, parti
         let idx: Vec<usize> = existing.iter().enumerate().filter(|(_, e)| partial.contains(&e.id)).map(|(i, _)| i).collect();
         // Parts already selected (an earlier selection, with Shift) stay selected, cut or not.
         let parts: Vec<Part> = idx.iter().filter_map(|&i| existing.get(i)).map(|e| Part::Shape(e.as_ref(), s.selection.contains(here, e.id))).collect();
-        match merge::remerge_with(s, &parts, Some(cutter)) {
+        match merge::remerge_for_replace(s, &existing, &idx, &parts, Some(cutter), None) {
             Some(rm) if !rm.inside.is_empty() => {
                 origin = rm.from.iter().filter_map(|&(piece, part)| idx.get(part).and_then(|&i| existing.get(i)).map(|e| (piece, e.id))).collect();
                 cut = rm.inside.len();
@@ -1034,7 +1094,7 @@ fn lasso_layer(s: &mut Session, cutter: &Path, mut picked: Vec<ElementId>, parti
                 let mut inside = rm.inside;
                 inside.extend(rm.picked.iter().filter(|id| !inside.contains(id)).copied().collect::<Vec<_>>());
                 picked.extend(inside.iter().copied());
-                merge::replace(s, &idx, rm.out, false)?;
+                merge::replace(s, &idx, rm.piece_runs, rm.out, None)?;
                 inside_all = inside;
             }
             // Only their bounds reached the loop's box: nothing of them lies inside the loop.
@@ -1104,6 +1164,10 @@ pub(crate) fn remerge_in_place_ids(s: &mut Session, ids: &[ElementId]) -> Result
 /// [`remerge_in_place`], returning which raw element ids were replaced and each committed piece's
 /// topmost source element id.
 pub(crate) fn remerge_in_place_mapped(s: &mut Session, ids: &[ElementId]) -> Result<RemergeMap> {
+    remerge_mapped(s, ids, None)
+}
+
+fn remerge_mapped(s: &mut Session, ids: &[ElementId], original: Option<&[Arc<Element>]>) -> Result<RemergeMap> {
     if ids.is_empty() {
         return Ok(RemergeMap::default());
     }
@@ -1117,10 +1181,10 @@ pub(crate) fn remerge_in_place_mapped(s: &mut Session, ids: &[ElementId]) -> Res
     let here = s.layer;
     let parts: Vec<Part> = touching.iter().filter_map(|&i| existing.get(i)).map(|e| Part::Shape(e.as_ref(), s.selection.contains(here, e.id))).collect();
     // Too much to merge at once: the shapes stay as edited.
-    let Some(rm) = merge::remerge_with(s, &parts, None) else { return Ok(RemergeMap::default()) };
+    let Some(rm) = merge::remerge_edit(s, &existing, &touching, &parts, original) else { return Ok(RemergeMap::default()) };
     let gone: Vec<ElementId> = touching.iter().filter_map(|&i| existing.get(i)).map(|e| e.id).collect();
     let from: Vec<(ElementId, ElementId)> = rm.from.iter().filter_map(|&(piece, part)| touching.get(part).and_then(|&i| existing.get(i)).map(|e| (piece, e.id))).collect();
-    merge::replace(s, &touching, rm.out, false)?;
+    merge::replace(s, &touching, rm.piece_runs, rm.out, None)?;
     s.selection.retain(|l, id| l != here || !gone.contains(&id));
     s.selection.extend_on(here, rm.picked);
     Ok(RemergeMap { gone, from })

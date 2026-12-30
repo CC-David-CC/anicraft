@@ -3,10 +3,11 @@
 //! The rules live in the engine so every front end (desktop, CLI, agents) is equally safe:
 //! irreversible actions are refused unless the params carry `"confirm": true`.
 
-use crate::Session;
+use crate::params::opt_u32;
+use crate::{EngineError, Result, Session};
 use anicraft_doc::{Keyframe, Layer, LayerId};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A confirmation the user must give before a command runs.
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +84,141 @@ fn camera_removal(_: &Session, l: &Layer) -> Option<Confirmation> {
         action: "Remove Camera".into(),
         irreversible: false,
     })
+}
+
+/// The files command `id` with `p` writes as an export or a publish, each at the name the command
+/// would write it: a sequence's frames, a sprite sheet's image and its frame map, what Publish
+/// plans (formats that are off or can't run here write nothing). Empty for any other command,
+/// and for params the command refuses, which the command itself reports. Errors only for a
+/// sprite sheet whose image isn't a PNG: it is refused before anything asks or writes.
+pub(crate) fn destinations(s: &Session, id: &str, p: &Value) -> Result<Vec<PathBuf>> {
+    let text = |k: &str| p.get(k).and_then(Value::as_str).map(PathBuf::from);
+    Ok(match id {
+        // A plug-in export trims its path before writing it (`plugin_export::plan`).
+        "file.export_plugin" => p.get("path").and_then(Value::as_str).map(|path| PathBuf::from(path.trim())).into_iter().collect(),
+        "file.export_png" | "file.export_gif" | "file.export_apng" | "file.export_webp" | "file.export_svg" | "file.export_video" | "file.export_lottie" | "file.export_html" | "file.export_audio" => text("path").into_iter().collect(),
+        "file.export_sprite_sheet" => match p.get("path").and_then(Value::as_str) {
+            Some(path) => crate::cmds_file::sprite_sheet_files(path)?.to_vec(),
+            None => Vec::new(),
+        },
+        "file.export_png_sequence" | "file.export_svg_sequence" => match (text("dir"), opt_u32(p, "from"), opt_u32(p, "to")) {
+            (Some(dir), Ok(from), Ok(to)) => {
+                let ext = if id == "file.export_svg_sequence" { "svg" } else { "png" };
+                crate::cmds_file::sequence_files(&dir, ext, s.doc.frame_count(), from, to)
+            }
+            _ => Vec::new(),
+        },
+        "file.publish" => crate::publish::planned(s, p).map(|steps| steps.iter().filter(|st| st.skip.is_none()).flat_map(|st| st.files.iter().cloned()).collect()).unwrap_or_default(),
+        _ => Vec::new(),
+    })
+}
+
+/// Refuses an export or publish that would write the document it was made from, even with
+/// `confirm`: an export never replaces its own document (the desktop, the CLI, agents and
+/// Publish alike). Also checks a sprite sheet's destination before anything asks or writes.
+pub(crate) fn document_guard(s: &Session, id: &str, p: &Value) -> Result<()> {
+    guard_destinations(s, &destinations(s, id, p)?)
+}
+
+/// [`document_guard`] for destinations already named: a plug-in export the desktop runs on
+/// its worker, which never passes through the command dispatcher.
+pub(crate) fn guard_destinations(s: &Session, files: &[PathBuf]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    // The document's own file, and for an imported document the file (or XFL folder) it came
+    // from: neither is an export destination.
+    let mut protected: Vec<&Path> = Vec::new();
+    if let Some(path) = s.path.as_deref() {
+        protected.push(path);
+    }
+    if let Some(imported) = &s.imported {
+        protected.push(&imported.source);
+        if imported.package != imported.source {
+            protected.push(&imported.package);
+        }
+    }
+    // Exact names match even when the document's file is gone; anything else is decided by
+    // identity, so a file differing only in case is another file wherever the file system
+    // keeps both, and the same file (by identity) wherever it does not.
+    let protected_keys: Vec<Vec<crate::vfs::IdentityKey>> = protected.iter().map(|doc| crate::vfs::identity_keys_own(doc)).collect();
+    // An XFL package's file identities, collected once for every destination: a hard link
+    // outside the folder to a file inside it is that file. `None` is a scan that could not
+    // finish (unreadable, over the bound, or outside the automation read roots), which
+    // refuses a destination that already exists rather than guessing it is safe.
+    let any_existing = files.iter().any(|f| std::fs::symlink_metadata(f).is_ok());
+    let package_keys: Vec<Option<Option<std::collections::HashSet<crate::vfs::IdentityKey>>>> = protected
+        .iter()
+        .map(|doc| {
+            if any_existing && std::fs::metadata(doc).is_ok_and(|m| m.is_dir()) { Some(package_identities(doc)) } else { None }
+        })
+        .collect();
+    for f in files {
+        let keys = crate::vfs::identity_keys_own(f);
+        let exists = std::fs::symlink_metadata(f).is_ok();
+        for (i, (doc, doc_keys)) in protected.iter().zip(&protected_keys).enumerate() {
+            let is_dir = std::fs::metadata(doc).is_ok_and(|m| m.is_dir());
+            let inside = exists
+                && is_dir
+                && match (crate::vfs::resolved(f), crate::vfs::resolved(doc)) {
+                    (Some(f), Some(doc)) => f != doc && f.starts_with(&doc),
+                    _ => false,
+                };
+            let in_package = exists
+                && is_dir
+                && match &package_keys[i] {
+                    Some(Some(set)) => keys.iter().any(|k| set.contains(k)),
+                    Some(None) => {
+                        return Err(EngineError::State(format!(
+                            "{} already exists and the document's package could not be checked, so it cannot be told apart from a file in it: choose another file name.",
+                            f.display()
+                        )));
+                    }
+                    None => false,
+                };
+            if f.as_path() == *doc || keys.iter().any(|k| doc_keys.contains(k)) || inside || in_package {
+                let name = doc.file_name().map_or_else(|| doc.display().to_string(), |n| n.to_string_lossy().into_owned());
+                return Err(EngineError::State(format!(
+                    "{} is the document this comes from ({name}): an export never replaces the document it was made from, even with confirm. Choose another file name.",
+                    f.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every file identity in an XFL package folder, bounded, linked folders not followed.
+/// `None` when the scan cannot finish: unreadable, over the bound, or outside the
+/// automation read roots (the walk lists the package, so it stays inside that policy).
+#[cfg(unix)]
+fn package_identities(package: &Path) -> Option<std::collections::HashSet<crate::vfs::IdentityKey>> {
+    if crate::access::active() && !crate::access::permitted(package, crate::access::Access::Read) {
+        return None;
+    }
+    let mut set = std::collections::HashSet::new();
+    let mut stack = vec![package.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            seen += 1;
+            if seen > 100_000 {
+                return None;
+            }
+            if entry.file_type().ok()?.is_dir() {
+                stack.push(entry.path());
+            } else {
+                set.extend(crate::vfs::identity_keys_own(&entry.path()));
+            }
+        }
+    }
+    Some(set)
+}
+
+#[cfg(not(unix))]
+fn package_identities(_: &Path) -> Option<std::collections::HashSet<crate::vfs::IdentityKey>> {
+    Some(std::collections::HashSet::new())
 }
 
 /// The confirmation `id` with `p` needs right now, if any.
@@ -212,8 +348,9 @@ pub fn confirmation(s: &Session, id: &str, p: &Value) -> Option<Confirmation> {
             (!same && crate::vfs::exists(path)).then(|| overwrite(path, "Saving"))
         }
         "file.export_png" | "file.export_gif" | "file.export_apng" | "file.export_webp" | "file.export_svg" | "file.export_video" | "file.export_lottie" | "file.export_html" | "file.export_audio" | "file.export_plugin" => {
-            let path = Path::new(p.get("path").and_then(Value::as_str)?);
-            crate::vfs::exists(path).then(|| overwrite(path, "Exporting"))
+            // The destination as the command writes it (a plug-in export trims its path).
+            let path = destinations(s, id, p).ok()?.into_iter().next()?;
+            crate::vfs::exists(&path).then(|| overwrite(&path, "Exporting"))
         }
         "file.publish" => {
             // Publishing replaces what is already there; what this session published itself
@@ -235,18 +372,14 @@ pub fn confirmation(s: &Session, id: &str, p: &Value) -> Option<Confirmation> {
         }
         "file.export_sprite_sheet" => {
             // The sheet and its frame map: either one already there is replaced.
-            let path = Path::new(p.get("path").and_then(Value::as_str)?);
-            let json = path.with_extension("json");
-            [path, json.as_path()].into_iter().find(|f| crate::vfs::exists(f)).map(|f| overwrite(f, "Exporting"))
+            destinations(s, id, p).ok()?.into_iter().find(|f| crate::vfs::exists(f)).map(|f| overwrite(&f, "Exporting"))
         }
         "file.export_png_sequence" | "file.export_svg_sequence" => {
+            // Asks when a frame it would write is already there, by its exact name: the folder
+            // is not listed, so frames it would not write (or cannot see) are left alone.
             let dir = Path::new(p.get("dir").and_then(Value::as_str)?);
-            let ext = if id == "file.export_svg_sequence" { ".svg" } else { ".png" };
-            let has_frames = crate::vfs::list(dir, 10_000).iter().any(|e| {
-                let n = e.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-                n.starts_with("frame_") && n.ends_with(ext)
-            });
-            has_frames.then(|| Confirmation {
+            let there = destinations(s, id, p).ok()?.iter().any(|f| crate::vfs::probe_exists(f) != Some(false));
+            there.then(|| Confirmation {
                 title: "Replace exported frames?".into(),
                 message: format!("{} already contains exported frames. Matching files will be replaced; this cannot be undone.", dir.display()),
                 action: "Replace".into(),

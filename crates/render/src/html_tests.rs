@@ -569,6 +569,71 @@ fn stroke_caps_joins_and_dashes_reach_the_page() {
 }
 
 #[test]
+fn a_faded_filled_stroked_shape_and_its_raw_pieces_fade_as_one_in_the_page() {
+    use anicraft_doc::Stroke;
+    let mut doc = Document::default();
+    let el = |id: u64, shape: Shape, alpha: f32| {
+        Arc::new(Element { id: ElementId(id), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::Alpha(alpha), kind: ElementKind::Shape(shape) })
+    };
+    let object = Shape::filled(Path::rect(10.0, 10.0, 80.0, 60.0), Paint::Solid(Rgba::hex(0xff0000))).with_stroke(Rgba::hex(0x0000ff), 20.0);
+    let mut fill_piece = Shape::filled(Path::rect(110.0, 10.0, 80.0, 60.0), Paint::Solid(Rgba::hex(0xff0000)));
+    fill_piece.merge = true;
+    let stroke_piece = Shape {
+        path: Arc::new(Path::rect(110.0, 10.0, 80.0, 60.0)),
+        fill: None,
+        stroke: Some(Stroke::new(Rgba::hex(0x0000ff), 20.0)),
+        fill_rule: FillRule::NonZero,
+        merge: true,
+        warp: None,
+        primitive: None,
+    };
+    let elements = vec![el(1, object, 0.5), el(2, fill_piece, 0.5), el(3, stroke_piece, 0.5), rect(4, 210.0, 10.0, 40.0, 40.0, 0x00ff00)];
+    Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframe_mut(0).unwrap().elements = elements;
+    let m = movie(&doc, &HtmlOptions::default());
+    let mut js = Js::new(&m);
+    js.eval("P.start()");
+    let st = start(&doc, &mut NoScripts).state;
+    // Same items, groups and colour effects as the Rust evaluator: the object in its own
+    // fade group, the two raw pieces sharing one, the opaque rectangle in none.
+    same_display_list(&mut js, &m, &doc, &st, "faded shape and raw pieces");
+    let dl = evaluate_player(&doc, &st);
+    assert_eq!(dl.groups.len(), 2);
+    assert_eq!((dl.items[0].group, dl.items[1].group, dl.items[2].group, dl.items[3].group), (Some(0), Some(1), Some(1), None));
+}
+
+#[test]
+fn cancelled_alpha_offsets_and_nested_groups_keep_their_boundaries_in_the_page() {
+    let shape = |id: u64, x: f32, color: ColorEffect| {
+        let sh = Shape::filled(Path::rect(x, 10.0, 80.0, 60.0), Paint::Solid(Rgba::hex(0xff0000))).with_stroke(Rgba::hex(0x0000ff), 20.0);
+        Arc::new(Element { id: ElementId(id), name: String::new(), transform: Affine::IDENTITY, color, kind: ElementKind::Shape(sh) })
+    };
+    let group = |id: u64, layer: u64, color: ColorEffect, members: Vec<Arc<Element>>| {
+        Arc::new(Element { id: ElementId(id), name: String::new(), transform: Affine::IDENTITY, color, kind: ElementKind::group(LayerId(layer), members) })
+    };
+    let advanced = |mul: f32, add: f32| ColorEffect::Advanced(ColorTransform { mul: [1.0, 1.0, 1.0, mul], add: [0.0, 0.0, 0.0, add] });
+    let mut doc = Document::default();
+    // The offsets cancel when composed, but each source effect keeps its paints apart in
+    // the evaluator, so the page must not fade the shape as one group either.
+    let cancelled = group(10, 100, advanced(0.5, 0.1), vec![shape(11, 10.0, advanced(0.5, -0.2))]);
+    // Two nested sibling groups, each holding a half-faded filled, stroked shape: each
+    // shape fades in a group of its own, never one shared across the boundary.
+    let nested = group(20, 200, ColorEffect::default(), vec![
+        group(21, 201, ColorEffect::default(), vec![shape(22, 110.0, ColorEffect::Alpha(0.5))]),
+        group(23, 202, ColorEffect::default(), vec![shape(24, 210.0, ColorEffect::Alpha(0.5))]),
+    ]);
+    Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframe_mut(0).unwrap().elements = vec![cancelled, nested];
+    let m = movie(&doc, &HtmlOptions::default());
+    let items = m.json["contents"][0]["l"][0]["e"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert!(items[0].get("mg").is_none(), "cancelled offsets must not group: {items:?}");
+    assert!(items[1]["mg"].is_u64() && items[2]["mg"].is_u64() && items[1]["mg"] != items[2]["mg"], "nested groups share a fade group: {items:?}");
+    let mut js = Js::new(&m);
+    js.eval("P.start()");
+    let st = start(&doc, &mut NoScripts).state;
+    same_display_list(&mut js, &m, &doc, &st, "cancelled offsets and nested groups");
+}
+
+#[test]
 fn what_does_not_carry_across_is_reported() {
     let mut doc = fixture();
     let tl = doc.timeline_mut(0);
@@ -1840,4 +1905,157 @@ fn layers_that_follow_a_parent_layer_come_across() {
     compare(&arm, &vec![(vec![], vec![]); 30]);
     let page = to_html(&arm, &HtmlOptions::default()).unwrap().html;
     assert!(page.contains("\"r\":["), "followers carry their space");
+}
+
+#[test]
+fn offsets_that_cancel_between_nested_groups_fade_the_shape_as_one_in_the_page() {
+    // The ancestors' offsets cancel when composed, so the half-alpha shape inside them groups
+    // as the evaluator groups it, not as if an offset still applied.
+    let advanced = |add: f32| ColorEffect::Advanced(ColorTransform { mul: [1.0; 4], add: [0.0, 0.0, 0.0, add] });
+    let object = Arc::new(Element {
+        id: ElementId(3),
+        name: String::new(),
+        transform: Affine::IDENTITY,
+        color: ColorEffect::Alpha(0.5),
+        kind: ElementKind::Shape(Shape::filled(Path::rect(10.0, 10.0, 80.0, 60.0), Paint::Solid(Rgba::hex(0xff0000))).with_stroke(Rgba::hex(0x0000ff), 20.0)),
+    });
+    let inner = Arc::new(Element { id: ElementId(2), name: String::new(), transform: Affine::IDENTITY, color: advanced(-0.25), kind: ElementKind::group(LayerId(2), vec![object]) });
+    let outer = Arc::new(Element { id: ElementId(1), name: String::new(), transform: Affine::IDENTITY, color: advanced(0.25), kind: ElementKind::group(LayerId(1), vec![inner]) });
+    let mut doc = Document::default();
+    Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframe_mut(0).unwrap().elements = vec![outer];
+    let m = movie(&doc, &HtmlOptions::default());
+    let items = m.json["contents"][0]["l"][0]["e"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(items[0]["mg"].is_u64(), "cancelled offsets must group the shape: {items:?}");
+    let mut js = Js::new(&m);
+    js.eval("P.start()");
+    let st = start(&doc, &mut NoScripts).state;
+    same_display_list(&mut js, &m, &doc, &st, "offsets cancelling between nested groups");
+}
+
+#[test]
+fn a_zero_width_stroke_still_fades_its_fill_as_one_group() {
+    // The evaluator groups a filled shape with a stroke of any width, so the page must give the
+    // fill the same run even though a zero-width stroke is drawn as nothing.
+    let shape = Shape::filled(Path::rect(10.0, 10.0, 80.0, 60.0), Paint::Solid(Rgba::hex(0xff0000))).with_stroke(Rgba::hex(0x0000ff), 0.0);
+    let el = Arc::new(Element { id: ElementId(1), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::Alpha(0.5), kind: ElementKind::Shape(shape) });
+    let mut doc = Document::default();
+    Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframe_mut(0).unwrap().elements = vec![el];
+    let m = movie(&doc, &HtmlOptions::default());
+    let items = m.json["contents"][0]["l"][0]["e"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(items[0]["mg"].is_u64(), "the fill is one fade run with its zero-width stroke: {items:?}");
+    assert!(items[0].get("s").is_none(), "a zero-width stroke draws nothing in the page: {items:?}");
+    let st = start(&doc, &mut NoScripts).state;
+    assert_eq!(evaluate_player(&doc, &st).groups.len(), 1);
+}
+
+#[test]
+fn a_fade_run_does_not_continue_across_a_group_in_the_page() {
+    // Two raw pieces at half alpha, a group holding two more at that alpha, then two after the
+    // group: the page gives the pieces after the group an identity of their own, not the one
+    // inside the group, and the player fades the six as the evaluator does.
+    let raw = |id: u64, x: f32| {
+        let mut shape = Shape::filled(Path::rect(x, 10.0, 10.0, 10.0), Paint::Solid(Rgba::hex(0xff0000)));
+        shape.merge = true;
+        Arc::new(Element {
+            id: ElementId(id),
+            name: String::new(),
+            transform: Affine::IDENTITY,
+            color: ColorEffect::Alpha(0.5),
+            kind: ElementKind::Shape(shape),
+        })
+    };
+    let group = Arc::new(Element {
+        id: ElementId(2),
+        name: String::new(),
+        transform: Affine::IDENTITY,
+        color: ColorEffect::None,
+        kind: ElementKind::group(LayerId(2), vec![raw(3, 30.0), raw(4, 40.0)]),
+    });
+    let mut doc = Document::default();
+    Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframe_mut(0).unwrap().elements =
+        vec![raw(1, 10.0), raw(5, 20.0), group, raw(6, 50.0), raw(7, 60.0)];
+    let m = movie(&doc, &HtmlOptions::default());
+    let items = m.json["contents"][0]["l"][0]["e"].as_array().unwrap();
+    let mg: Vec<Option<u64>> = items.iter().map(|i| i["mg"].as_u64()).collect();
+    assert_eq!(mg.len(), 6, "{items:?}");
+    assert!(mg.iter().all(Option::is_some), "{mg:?}");
+    assert!(mg[0] == mg[1] && mg[2] == mg[3] && mg[4] == mg[5], "{mg:?}");
+    assert!(mg[0] != mg[2] && mg[2] != mg[4] && mg[0] != mg[4], "{mg:?}");
+    let mut js = Js::new(&m);
+    js.eval("P.start()");
+    let st = start(&doc, &mut NoScripts).state;
+    same_display_list(&mut js, &m, &doc, &st, "a fade run across a group");
+}
+
+#[test]
+fn a_lone_raw_piece_in_the_page_has_no_fade_group_as_in_the_evaluator() {
+    // One merged piece at half alpha with nothing else at that fade: the evaluator gives it no
+    // group of its own (it joins no run), so neither may the page, and the player draws it as
+    // the evaluator does.
+    let raw = |id: u64, x: f32| {
+        let mut shape = Shape::filled(Path::rect(x, 10.0, 10.0, 10.0), Paint::Solid(Rgba::hex(0xff0000)));
+        shape.merge = true;
+        Arc::new(Element {
+            id: ElementId(id),
+            name: String::new(),
+            transform: Affine::IDENTITY,
+            color: ColorEffect::Alpha(0.5),
+            kind: ElementKind::Shape(shape),
+        })
+    };
+    let mut doc = Document::default();
+    Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframe_mut(0).unwrap().elements = vec![raw(1, 10.0), rect(2, 40.0, 10.0, 10.0, 10.0, 0x00ff00)];
+    let m = movie(&doc, &HtmlOptions::default());
+    let items = m.json["contents"][0]["l"][0]["e"].as_array().unwrap();
+    assert!(items[0]["mg"].is_null(), "{items:?}");
+    assert!(evaluate_player(&doc, &start(&doc, &mut NoScripts).state).groups.is_empty());
+    let mut js = Js::new(&m);
+    js.eval("P.start()");
+    let st = start(&doc, &mut NoScripts).state;
+    same_display_list(&mut js, &m, &doc, &st, "a lone raw piece");
+}
+
+#[test]
+fn faded_pieces_either_side_of_a_nested_group_draw_as_without_it() {
+    // A pair of raw pieces at half alpha before a group, and another pair after it, the group
+    // holding a faded piece far off: each pair fades as one group of its own, so their pixels
+    // are the same as with no group between them (a run carried across the group would make
+    // the overlap of the pair after it fade in the group's, not its own).
+    let raw = |id: u64, x: f32, y: f32| {
+        let mut shape = Shape::filled(Path::rect(x, y, 40.0, 40.0), Paint::Solid(Rgba::hex(0xff0000)));
+        shape.merge = true;
+        Arc::new(Element { id: ElementId(id), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::Alpha(0.5), kind: ElementKind::Shape(shape) })
+    };
+    let group = Arc::new(Element {
+        id: ElementId(9),
+        name: String::new(),
+        transform: Affine::IDENTITY,
+        color: ColorEffect::None,
+        kind: ElementKind::group(LayerId(9), vec![raw(10, 200.0, 200.0)]),
+    });
+    let before = vec![raw(1, 10.0, 10.0), raw(2, 30.0, 30.0)];
+    let after = vec![raw(3, 10.0, 100.0), raw(4, 30.0, 120.0)];
+    let picture = |elements: Vec<Arc<Element>>| {
+        let mut doc = Document::default();
+        Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframe_mut(0).unwrap().elements = elements;
+        let dl = anicraft_doc::evaluate(&doc, 0);
+        crate::render(&dl, &crate::View { transform: Affine::IDENTITY, width: 300, height: 300, background: Some(Rgba::WHITE) }).unwrap().0
+    };
+    let mut with_group = before.clone();
+    with_group.push(group);
+    with_group.extend(after.clone());
+    let with_group = picture(with_group);
+    let without = picture(before.into_iter().chain(after).collect());
+    for (y0, y1) in [(10, 70), (100, 160)] {
+        for y in y0..y1 {
+            for x in 10..70 {
+                let (a, b) = (with_group.pixel(x, y).unwrap(), without.pixel(x, y).unwrap());
+                for c in 0..4 {
+                    assert!((a[c] - b[c]).abs() < 0.01, "({x}, {y}) channel {c}: {a:?} vs {b:?}");
+                }
+            }
+        }
+    }
 }

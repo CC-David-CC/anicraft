@@ -433,10 +433,11 @@ impl BrowserSaver {
         &self.id
     }
 
-    pub fn write(&mut self, doc: Document, original: Option<&Path>) -> u64 {
+    pub fn write(&mut self, doc: Document, original: Option<&Path>, baseline: Option<anicraft_engine::format::Fingerprint>) -> u64 {
         self.next_tag += 1;
         let tag = self.next_tag;
-        let meta = RecoveryMeta::describe(&self.id, &doc, original);
+        let mut meta = RecoveryMeta::describe(&self.id, &doc, original);
+        meta.original_fingerprint = baseline;
         let t = web_time::Instant::now();
         let outcome = match anicraft_engine::format::to_json(&doc) {
             Ok(json) => {
@@ -466,9 +467,9 @@ impl BrowserSaver {
         std::mem::take(&mut *self.done.borrow_mut())
     }
 
-    pub fn finish(mut self, last: Option<(Document, Option<PathBuf>)>) -> Vec<Outcome> {
+    pub fn finish(mut self, last: Option<(Document, Option<PathBuf>, Option<anicraft_engine::format::Fingerprint>)>) -> Vec<Outcome> {
         match last {
-            Some((doc, original)) => self.write(doc, original.as_deref()),
+            Some((doc, original, baseline)) => self.write(doc, original.as_deref(), baseline),
             None => self.clear(),
         };
         self.poll()
@@ -533,7 +534,8 @@ pub fn scan(own: Option<&str>) -> Option<Vec<Entry>> {
         .filter_map(|id| {
             let meta = serde_json::from_str::<RecoveryMeta>(&storage_get(&meta_key(id))?).ok()?;
             let bytes = storage_get(&doc_key(id))?.len() as u64;
-            Some(Entry { session: id.to_string(), document: PathBuf::new(), meta, bytes })
+            let original_newer = meta.original_is_newer();
+            Some(Entry { session: id.to_string(), document: PathBuf::new(), meta, bytes, original_newer })
         })
         .collect();
     found.sort_by_key(|e| std::cmp::Reverse(e.meta.saved_at));

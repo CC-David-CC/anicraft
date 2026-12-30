@@ -673,10 +673,22 @@ impl<'a> Layout<'a> {
 /// instance appeared. Layer volumes multiply down through the symbols, a muted layer is silent.
 /// Missing or undecodable sounds are left out. Pure: same document, same voices.
 pub fn voices(doc: &Document, rate: u32) -> Vec<Voice> {
+    voices_of(doc, rate, 0..doc.scenes.len())
+}
+
+/// The voices of one scene alone, at the movie's own output frames: the scene's first frame is
+/// at `frame_start(doc.scene_start(scene))`, as in [`voices`]. Stage playback installs these:
+/// its clock runs on past the scene's end until the playhead stops or loops, so a later scene's
+/// sounds must not be mixed there. Event sounds still ringing at the end play out as before.
+pub fn scene_voices(doc: &Document, rate: u32, scene: usize) -> Vec<Voice> {
+    voices_of(doc, rate, scene..scene.saturating_add(1))
+}
+
+fn voices_of(doc: &Document, rate: u32, scenes: std::ops::Range<usize>) -> Vec<Voice> {
     let fps = doc.stage.fps;
     let movie_end = frame_start(u64::from(doc.frame_count()), fps, rate);
     let mut lay = Layout { doc, fps, rate, sounding: sounding_symbols(doc), placed: Vec::new(), budget: MAX_STRETCHES };
-    for (si, scene) in doc.scenes.iter().enumerate() {
+    for (si, scene) in doc.scenes.iter().enumerate().filter(|(si, _)| scenes.contains(si)) {
         let st = Stretch { g0: u64::from(doc.scene_start(si)), l0: 0, n: u64::from(scene.timeline.frame_count()), advancing: true, enters: true, gain: 1.0 };
         lay.timeline(&scene.timeline, st, 0);
     }

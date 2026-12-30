@@ -262,6 +262,21 @@ impl DevTools {
         self.key("Enter", "Enter", 13, false, Some("\r"));
     }
 
+    /// The browser's text input follows the editor's caret. The command palette is near
+    /// the top, the folder prompt below it. Wait for the focus change between two Enters
+    /// even on a slow software renderer.
+    fn wait_for_input(&mut self, below: Option<f64>) -> f64 {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let y = self.eval("document.activeElement instanceof HTMLInputElement ? document.activeElement.getBoundingClientRect().top : null");
+            if let Some(top) = y.as_f64().filter(|top| below.is_none_or(|previous| *top > previous)) {
+                return top;
+            }
+            assert!(Instant::now() < until, "the editor did not focus the next text field");
+            self.pump(Duration::from_millis(50));
+        }
+    }
+
     /// Answers the file picker the page just opened with `file`.
     fn choose(&mut self, file: &Path) {
         let opened = self.event("Page.fileChooserOpened", Duration::from_secs(10)).expect("the browser's file picker did not open");
@@ -433,6 +448,14 @@ fn an_artist_can_work_in_a_real_browser() {
     let reopened: Value = serde_json::from_slice(&second[0].1).expect("a document");
     assert!(reopened != sample, "the picked file opened, though a document with its name was open (the first document was saved again instead)");
 
+    // The fixture opens on an armature layer, which only accepts poses.
+    // Make a regular layer through the editor before importing the picture.
+    t.ctrl('k');
+    t.wait_for_input(None);
+    t.call("Input.insertText", json!({"text": "New Layer"}));
+    t.pump(Duration::from_millis(500));
+    t.enter();
+
     // Import to Stage (Ctrl+R, which a browser would reload the page on): the picture is in
     // the document that is saved next.
     t.eval("window.anicraftCheck = true");
@@ -443,6 +466,10 @@ fn an_artist_can_work_in_a_real_browser() {
     let third = downloaded(&got, &mut t);
     assert_eq!(third.len(), 1, "saving after the import: {:?}", names(&third));
     assert!(third[0].1.len() > second[0].1.len(), "the imported picture is in the saved document");
+    let imported: Value = serde_json::from_slice(&third[0].1).expect("the document after Import to Stage");
+    let bitmap = &imported["document"]["bitmaps"][0];
+    assert_eq!(bitmap["name"].as_str(), picture.file_name().and_then(|name| name.to_str()));
+    assert!(bitmap["png"].as_str().is_some_and(|data| !data.is_empty()), "the imported picture has pixels");
 
     // F5 inserts a frame, as in the desktop app; it must not reload the page (the document is
     // saved, so nothing would even ask).
@@ -453,9 +480,11 @@ fn an_artist_can_work_in_a_real_browser() {
     // Export a PNG sequence from the command palette: every frame arrives, as one archive (a
     // browser drops most of a run of downloads).
     t.ctrl('k');
+    let palette = t.wait_for_input(None);
     t.call("Input.insertText", json!({"text": "Export PNG Sequence"}));
     t.pump(Duration::from_millis(500));
     t.enter();
+    t.wait_for_input(Some(palette));
     t.enter();
     let frames = downloaded(&got, &mut t);
     assert_eq!(frames.len(), 1, "a sequence is one download: {:?}", names(&frames));

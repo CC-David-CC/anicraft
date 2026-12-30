@@ -444,6 +444,23 @@ fn scenes_play_in_order_guides_are_silent_and_missing_sounds_are_skipped() {
 }
 
 #[test]
+fn a_scene_s_voices_stop_where_the_scene_does_and_the_next_scene_has_its_own() {
+    let mut d = doc_with(&[(0, 3, with(SoundSync::Event, 1, false))], vec![ramp_sound(7, 100)]);
+    let first = d.scenes[0].clone();
+    d.scenes.push(Arc::new(Scene { name: "Next".into(), timeline: first.timeline.clone(), guides: Vec::new() }));
+    let fps = d.stage.fps;
+    let second_at = frame_start(u64::from(d.scene_start(1)), fps, 8000);
+    assert!(second_at > 0, "the second scene starts after the first");
+    let one = scene_voices(&d, 8000, 0);
+    let two = scene_voices(&d, 8000, 1);
+    assert_eq!(one.len(), 1, "only the first scene's sound");
+    assert_eq!(two.len(), 1, "only the second scene's sound");
+    assert!(one.iter().all(|v| v.at < second_at), "the first scene's sound is not heard from the second");
+    assert!(two.iter().all(|v| v.at >= second_at), "the second scene's sound is placed in the second scene");
+    assert_eq!(voices(&d, 8000).len(), 2, "the whole movie still lays out both");
+}
+
+#[test]
 fn sounds_only_inside_symbols_count_as_sounds() {
     let d = nested(SymbolKind::Graphic, 3, &[(0, 3, with(SoundSync::Stream, 1, false))], &[(0, 3, LoopMode::Loop, 0, 90)], 100);
     assert!(!d.timeline(0).layers.iter().any(|l| l.has_sounds()));

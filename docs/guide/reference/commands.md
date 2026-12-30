@@ -1,6 +1,6 @@
 # Command reference
 
-Everything you can do in AniCraft is a command: the menus, the shortcuts, the command palette (**Ctrl+K**, macOS **⌘K**), `anicraft-cli` and AI assistants over MCP all run the same 435 commands, listed here by menu. The id is what scripts and [working headless](../working-headless.md) use; the parameters are what a command takes as JSON. Commands that change the document are one undo step each. Your own shortcuts (**Help › Keyboard Shortcuts**) replace the defaults shown here; see the [shortcut reference](shortcuts.md).
+Everything you can do in AniCraft is a command: the menus, the shortcuts, the command palette (**Ctrl+K**, macOS **⌘K**), `anicraft-cli` and AI assistants over MCP all run the same 437 commands, listed here by menu. The id is what scripts and [working headless](../working-headless.md) use; the parameters are what a command takes as JSON. Commands that change the document are one undo step each. Your own shortcuts (**Edit › Keyboard Shortcuts**) replace the defaults shown here; see the [shortcut reference](shortcuts.md).
 
 This page is generated from the command registry, so it always matches the version of AniCraft it came with.
 
@@ -27,7 +27,7 @@ This page is generated from the command registry, so it always matches the versi
 - **Export Frame as SVG…** `file.export_svg` · File › Export
   Parameters: `{path, frame? (in the current scene), confirm?}`
 - **Export Video…** `file.export_video` · File › Export
-  Parameters: `{path (.mp4 or .webm), from?, to? (movie frames), scale?, audio? (default true: the movie's sounds, Opus in WebM, AAC in MP4), ffmpeg? (path; else ANICRAFT_FFMPEG, else ffmpeg on the PATH), confirm?}`
+  Parameters: `{path (.mp4, .m4v, .mov or .webm), from?, to? (movie frames), scale?, audio? (default true: the movie's sounds, AAC in MP4, Opus in WebM), crf? (quality, lower is better: 0 to 51 for MP4, default 14; 0 to 63 for WebM, default 30), max_bitrate? (kbit/s, 50 to 200000: the video stream's limit, sound not counted; MP4 keeps to it over a 2 s buffer, and the built-in encoder also aims for it, so simple animation can come out bigger than without; WebM aims to stay under it and hard content can go above), keyframe_interval? (the most frames between keyframes, 1 to 3600; default for a built-in MP4: 2 seconds' worth), h264_profile? (MP4 only: baseline | main | high (default) | high422 | high444), pixel_format? (yuv420p (default) | yuv422p | yuv444p), ffmpeg? (path of an ffmpeg to encode with), confirm?} → {written, frames, bytes, width, height, fps, audio, encoder: built-in | ffmpeg, encoding (the settings used)}. MP4, M4V and MOV are made by the built-in H.264 and AAC encoders and need nothing installed. ffmpeg makes them only when the ffmpeg parameter names one, when the video is larger or faster than the built-in encoder takes at its quality, or for what the built-in encoder lacks: crf 0, crf with max_bitrate, the high422 and high444 profiles, and yuv422p or yuv444p; its own default crf for MP4 is 18. No video frame can be larger than 16777216 pixels (4096x4096), nor an MP4 side longer than 16384. WebM is always made by ffmpeg: the one given, else ANICRAFT_FFMPEG, else ffmpeg on the PATH`
 - **Export Sprite Sheet…** `file.export_sprite_sheet` · File › Export
   Parameters: `{path (.png; the frame map goes beside it as .json), from?, to? (movie frames), scale?, columns?, padding?, background?, confirm?}`
 - **Export PNG Sequence…** `file.export_png_sequence` · File › Export
@@ -72,7 +72,7 @@ This page is generated from the command registry, so it always matches the versi
 - **Paste Frames** `timeline.paste_frames` · Edit › Timeline · **Ctrl+Alt+V** (macOS **⌥⌘V**) · changes the document
   Parameters: `{layer?, frame?} (top layer and first frame; default: active layer, playhead)`
 - **Select All** `edit.select_all` · **Ctrl+A** (macOS **⌘A**)
-  Parameters: `{}`
+  Parameters: `{layers?: [ids] (only the artwork on these layers, as selecting their frames on the timeline does; of several, never the camera's or an armature's)} every visible, unlocked layer's artwork at the playhead`
 - **Deselect All** `edit.deselect` · **Ctrl+Shift+A** (macOS **⇧⌘A**)
   Parameters: `{}`
 - **Clear** `edit.delete` · **Delete** (macOS **⌫**) · changes the document
@@ -138,11 +138,11 @@ This page is generated from the command registry, so it always matches the versi
 - **Create Motion Tween** `timeline.create_motion_tween` · changes the document
   Parameters: `{layer?, frame?, kind?: graphic|movie_clip|button (default: graphic)} (raw artwork or bitmaps or groups or several objects on the key become one symbol and report it; a one-frame span grows to a second)`
 - **Create Classic Tween** `timeline.create_tween` · changes the document
-  Parameters: `{layer?, frame?, easing? (as timeline.set_easing takes it)}`
+  Parameters: `{layer? | layers?: [..], frame?, count?, easing? (as timeline.set_easing takes it)}`
 - **Create Shape Tween** `timeline.create_shape_tween` · changes the document
-  Parameters: `{layer?, frame?, easing? (as timeline.set_easing takes it)}`
+  Parameters: `{layer? | layers?: [..], frame?, count?, easing? (as timeline.set_easing takes it)}`
 - **Remove Tween** `timeline.remove_tween` · changes the document
-  Parameters: `{layer?, frame?} (a motion tween leaves its object as it is on the first frame)`
+  Parameters: `{layer? | layers?: [..], frame?, count?} (a motion tween leaves its object as it is on the first frame)`
 - **New Layer** `layer.new` · Insert › Timeline · changes the document
   Parameters: `{name?}`
 - **New Folder** `layer.new_folder` · Insert › Timeline · changes the document
@@ -164,6 +164,8 @@ This page is generated from the command registry, so it always matches the versi
   Parameters: `{} opens an envelope around the selected shapes and drawing objects on the active layer (ADR 0080): a mesh of 4 × 4 Bézier control points over their bounds, at rest → {points: [[x, y] × 16] (row by row from the top-left), bounds: [x, y, w, h], shapes}. Then modify.envelope_move bends them. Symbols, text, groups and bitmaps can't be bent: break them apart first`
 - **Distort** `modify.distort` · Modify › Transform
   Parameters: `{} opens a distortion of the selected shapes and drawing objects on the active layer (ADR 0142): a frame round their bounds whose four corners move freely, at rest → {corners: [[x, y] × 4] (clockwise from the top-left), bounds: [x, y, w, h], shapes}. Then modify.distort_move reshapes them, and modify.envelope_close ends it. Symbols, text, groups and bitmaps can't be distorted: break them apart first`
+- **Stagger Frames…** `timeline.stagger_frames` · Modify › Timeline · changes the document
+  Parameters: `{layers | layer?, frame?, count?, interval: signed frames from -100 to 100, hold_first?: bool, overwrite?: bool, stretch_tweens?: bool (Ripple only, default false), padding?: none | empty | held}`
 - **Delete Layer** `layer.delete` · Modify › Timeline · changes the document
   Parameters: `{layer? | layers?: [ids] (default: every layer selected in the layer list; a folder goes with its contents)}`
 - **Move Layer Up** `layer.move_up` · Modify › Timeline · changes the document
@@ -378,7 +380,7 @@ These commands have no menu item: the panels, the stage and the timeline use the
 - **Magic Wand Selection** `raw.select_wand` · changes the document
   Parameters: `{x, y (stage coordinates), threshold? (0..=200, default 10: how far each of a pixel's red, green, blue and alpha, 0 to 255, may be from the clicked pixel's), smoothing?: pixels|rough|normal|smooth (default normal: the selection's edge may leave the pixels' edges by 0, 0.5, 1 or 2 bitmap pixels), add?: bool} the Lasso's Magic Wand: on the topmost filled shape under the point, which must be a bitmap that has been broken apart (Modify › Break Apart), selects the area of pixels joined to the clicked one, side to side, whose colour is within the threshold of it. The bitmap is cut along the area's edge, as the Lasso cuts (deselecting heals it). In a tiled bitmap fill the area stays within the copy clicked. Bitmaps of up to 4096 × 4096 pixels → {selected, cut, whole, pixels: the area's size in bitmap pixels, points: the points of its edge, edge_tolerance: how far (in bitmap pixels) the edge may leave the pixels' edges (more than the smoothing asked for when the edge had to be thinned to 10,000 points)}`
 - **Publish Settings** `publish.settings_set` · changes the document
-  Parameters: `{profile? (a whole profile, as publish.settings_get returns it), format? (html | gif | apng | webp | video | lottie | sprite_sheet | png_sequence | png | svg | audio), enabled?, output? (relative to the document's folder; {name} is the document's name), and that format's options: title, sound, fit (html); from, to, scale, loop (gif); from, to, scale, loop (true, false or how many times it plays; 0: forever), background (apng, webp); from, to, scale, audio (video); from, to, background (lottie); from, to, scale, columns, padding, background (sprite_sheet); from, to, scale, background (png_sequence); frame, scale, background (png); frame (svg); from, to, rate, bits (audio). from/to/frame are movie frames, null for the movie's ends}`
+  Parameters: `{profile? (a whole profile, as publish.settings_get returns it), format? (html | gif | apng | webp | video | lottie | sprite_sheet | png_sequence | png | svg | audio), enabled?, output? (relative to the document's folder; {name} is the document's name), and that format's options: title, sound, fit (html); from, to, scale, loop (gif); from, to, scale, loop (true, false or how many times it plays; 0: forever), background (apng, webp); from, to, scale, audio, and the encoder settings crf, max_bitrate, keyframe_interval, h264_profile, pixel_format (video; null puts an encoder setting back to its default); from, to, background (lottie); from, to, scale, columns, padding, background (sprite_sheet); from, to, scale, background (png_sequence); frame, scale, background (png); frame (svg); from, to, rate, bits (audio). from/to/frame are movie frames, null for the movie's ends}`
 - **Open Recent** `file.open_recent`
   Parameters: `{index? (in file.recent_list order, from 0) | path?, confirm? (needed over unsaved changes)}: opens it as file.open does; a file that is no longer there stays on the list, marked missing`
 - **Recent Files** `file.recent_list`
@@ -598,7 +600,7 @@ These commands have no menu item: the panels, the stage and the timeline use the
 - **Select Elements** `element.select`
   Parameters: ``{ids: [..], add?: bool, toggle?: bool, layer?} selects elements on any visible, unlocked layer at the playhead (ids are unique; `layer` looks only there); `toggle` takes each one that is selected out of the selection and adds the others (Shift+Space on a stage element); the active layer becomes the first one's unless it has some of them``
 - **Select at Point** `element.pick`
-  Parameters: ``{x, y, add?: bool, view?: stage|camera} the topmost element there on a visible, unlocked layer; `add` (Shift) adds it to the selection, or lets go of it, on any layer; with `view: camera` the point is on the movie's picture as the camera shows it (each layer through its depth)``
+  Parameters: ``{x, y, add?: bool, view?: stage|camera, slop?: number} the topmost element there on a visible, unlocked layer; slop adds hit tolerance in stage or camera output units (default 2); `add` (Shift) adds it to the selection, or lets go of it, on any layer; with `view: camera` the point is on the movie's picture as the camera shows it (each layer through its depth)``
 - **Move** `element.translate` · changes the document
   Parameters: ``{dx, dy, snap?, from?: [x, y]} moves the selection, on every layer; with `snap` (a distance) one of its corners or ends, or its box's corners or centre (the nearest to `from`), then snaps within that distance by the snap engine's priority (ADR 0076): a point, guide, line or fill edge of the rest, the grid, a whole pixel``
 - **Transform** `element.set_transform` · changes the document
@@ -769,6 +771,8 @@ These commands have no menu item: the panels, the stage and the timeline use the
   Parameters: `{} clears every visible, unlocked layer at the playhead (asks first; undoable)`
 - **Paint Bucket** `paint.bucket` · changes the document
   Parameters: ``{x, y, color?, gap? (stage units: how wide an opening still counts as closed), object?: bool} fills the closed area under the point, or recolours the fill there; unless `object` (default: the Object Drawing setting), the fill is raw and merges with the drawing (an area closed by raw lines and fills is filled exactly up to them)``
+- **Lasso Fill** `paint.lasso_fill` · changes the document
+  Parameters: `{points: [[x, y], ..] (a loop in stage coordinates, closed automatically with straight sides; 3..=10000 points), color?: "#rrggbb" or "#rrggbbaa" (default: the fill swatch's paint; an error while the swatch is None), mode?: normal|fills|behind|selection|inside (the Brush's paint modes: Paint Selection and Paint Inside clip the fill to the selected fills or to the fill the loop starts on; default normal), object?: bool (default: the Object Drawing setting)} fills the area the loop encloses on the active layer and keyframe, in one undo step; off Object Drawing the fill is raw and merges with the drawing → {element, elements, mode, merged}, or {painted: false, reason} when the paint mode leaves nothing to fill`
 - **Ink Bottle** `paint.ink` · changes the document
   Parameters: `{x, y, color?, width?, profile?, cap?, join?, miter?, style?, dash?, dash_offset?, dot_spacing?} (the tool's line style unless given; see stroke.set_style)`
 - **Eyedropper** `paint.pick`

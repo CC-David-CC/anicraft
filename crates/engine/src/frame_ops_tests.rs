@@ -557,6 +557,40 @@ fn break_apart_refuses_to_change_explicit_path_timing_and_turn() {
 }
 
 #[test]
+fn break_apart_refuses_a_symbol_with_parented_layers() {
+    let (mut s, [a, b, _]) = three_layers();
+    s.execute("layer.set_parent", &json!({"layer": b.0, "parent": a.0})).unwrap();
+    s.execute("modify.layers_to_symbol", &json!({"layers": [a.0, b.0]})).unwrap();
+    assert_eq!(s.doc.library.last().and_then(|x| x.timeline.layer(b)).and_then(|l| l.rig_parent), Some(a));
+    let before = s.doc.clone();
+    let err = s.execute("modify.break_apart_to_layers", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("layer parenting"));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn a_parented_symbol_duplicates_with_its_links_and_break_apart_still_refuses_it() {
+    let (mut s, [a, b, _]) = three_layers();
+    s.execute("layer.set_parent", &json!({"layer": b.0, "parent": a.0})).unwrap();
+    let v = s.execute("modify.layers_to_symbol", &json!({"layers": [a.0, b.0]})).unwrap();
+    let dup = s.execute("library.duplicate", &json!({"symbol": v["symbol"]})).unwrap();
+    let copy = s.doc.symbol(anicraft_doc::SymbolId(dup["symbol"].as_u64().unwrap())).unwrap();
+    let (ca, cb) = (&copy.timeline.layers[0], &copy.timeline.layers[1]);
+    assert_ne!(ca.id, a, "the copy has layers of its own");
+    assert_eq!(cb.rig_parent, Some(ca.id), "the copy's follower follows the copy's own layer");
+    // An instance of the copy, on a layer of its own and the only thing selected: the refusal is
+    // the copy's, not the original's.
+    s.frame = 0;
+    s.execute("layer.new", &json!({})).unwrap();
+    let placed = s.execute("library.place", &json!({"symbol": dup["symbol"]})).unwrap();
+    s.select_only([ElementId(placed["element"].as_u64().unwrap())]);
+    let before = s.doc.clone();
+    let err = s.execute("modify.break_apart_to_layers", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("layer parenting"), "{err}");
+    assert_eq!(s.doc, before, "a refused break apart changes nothing");
+}
+
+#[test]
 fn symbol_and_layer_conversions_say_why_they_can_t() {
     let (mut s, [a, _, _]) = three_layers();
     let before = s.doc.clone();
@@ -580,4 +614,46 @@ fn symbol_and_layer_conversions_say_why_they_can_t() {
     }
     let w = s.execute("modify.break_apart_to_layers", &json!({})).unwrap();
     assert_eq!(w["left_out"], json!(["blend mode"]));
+}
+
+#[test]
+fn stagger_only_splits_motion_when_a_retained_exposure_needs_a_new_start() {
+    let motion = motion_with_timing_boundary([99_990.0; 2], 90.0);
+    let make = |s: &mut Session, name: &str, keys: Vec<Keyframe>| {
+        let id = LayerId(s.doc.alloc_id());
+        let mut l = anicraft_doc::Layer::new(id, name);
+        l.keyframes = keys.into_iter().map(Arc::new).collect();
+        s.doc.timeline_mut(0).layers.push(Arc::new(l));
+        id
+    };
+
+    let mut s = session(vec![key(0, 19, vec![el(1, 0.0)])]);
+    let a = s.layer;
+    let b = make(&mut s, "Ordinary", vec![key(0, 19, vec![el(3, 0.0)])]);
+    let c = make(&mut s, "Explicit timing", vec![motion.clone()]);
+    let original = s.doc.clone();
+    let params = json!({"layers": [a.0, b.0, c.0], "frame": 10, "count": 2, "interval": 1});
+    let error = s.execute("timeline.stagger_frames", &params).unwrap_err();
+    assert!(error.to_string().contains("Rotation key outside its range"), "{error}");
+    assert_eq!(s.doc, original);
+    assert_eq!(s.history().undo_len(), 0);
+
+    for overwrite in [false, true] {
+        let mut s = Session::new(original.clone());
+        let params = json!({"layers": [a.0, c.0], "frame": 0, "count": 19, "interval": 1, "overwrite": overwrite});
+        s.execute("timeline.stagger_frames", &params).unwrap();
+        let moved = s.timeline().layer(c).unwrap().keyframe_at(1).unwrap();
+        assert_eq!((moved.start, moved.duration), (1, 19));
+        assert_eq!(moved.motion, motion.motion);
+    }
+
+    let mut dst_motion = motion;
+    dst_motion.start = 6;
+    let mut s = session(vec![key(0, 3, vec![el(1, 0.0)])]);
+    let a = s.layer;
+    let b = make(&mut s, "Overwrite the middle of a motion exposure", vec![key(0, 3, vec![el(3, 0.0)]), dst_motion]);
+    s.execute("timeline.stagger_frames", &json!({"layers": [a.0, b.0], "frame": 0, "count": 3, "interval": 9, "overwrite": true})).unwrap();
+    let keys = &s.timeline().layer(b).unwrap().keyframes;
+    assert_eq!(keys.iter().map(|k| (k.start, k.duration)).collect::<Vec<_>>(), [(0, 9), (9, 16)]);
+    assert!(keys.iter().all(|key| key.motion.is_none()));
 }

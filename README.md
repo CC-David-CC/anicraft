@@ -125,7 +125,7 @@ The sample animation, exported as an animated GIF by AniCraft's own renderer fro
   `evaluate(doc, frame)`. Classic tweens with easing presets and shape tweens with contour morphing.
 - **Open.** A documented native format (`.anicraft`, JSON). Opens Adobe Animate documents (`.fla`,
   `.xfl`, XFL folders), imports SVG to the stage, and exports PNG frames and sequences, animated GIF,
-  SVG frames, sprite sheets, Lottie, and WebM/MP4 through your own ffmpeg.
+  SVG frames, sprite sheets, Lottie, MP4, and WebM through your own ffmpeg.
 - **Agent-native.** Every action is an engine command. Drive the same engine from the UI, the CLI, a
   JSON-lines channel or the **MCP server**, so Claude and other agents can draw, animate and export.
 
@@ -248,10 +248,12 @@ Installers and executables are code-signed.
 
 ### macOS
 
+Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename uses `<arch>`. The `universal` download runs on either Mac.
+
 | Build | File | Notes |
 |---|---|---|
-| App, universal (Apple silicon + Intel) | `anicraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `anicraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| App, Apple silicon or Intel | `anicraft-<ver>-macos-<arch>.dmg` | Signed and notarized |
+| Command-line tool, Apple silicon or Intel | `anicraft-cli-<ver>-macos-<arch>.zip` | Signed and notarized |
 
 ### Linux
 

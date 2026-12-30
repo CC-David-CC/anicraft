@@ -21,6 +21,7 @@ anicraft-plugins.workspace = true
 craft-anicraft-format.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
 rayon.workspace = true
 web-time.workspace = true
@@ -32,6 +33,19 @@ regex.workspace = true
 craft-csv.workspace = true
 # Adobe Photoshop PSD/PSB reader for Import to Stage.
 craft-psd.workspace = true
+
+# The built-in MP4 export (ADR 0149): our own H.264 and AAC encoders and MP4 writer. Not in the
+# web build, which exports no video.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-video = { workspace = true, features = ["h264-encode", "threads"] }
+craft-audio = { workspace = true, features = ["aac-encode"] }
+craft-media.workspace = true
+
+# Windows file identity (volume serial number and file index) for telling hard links apart, as
+# the device and inode do on Unix (vfs::identity_keys). Unlicense OR MIT, already in the tree
+# through same-file and the other Windows crates; safe code only.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
 
 [dev-dependencies]
 anicraft-xml.workspace = true

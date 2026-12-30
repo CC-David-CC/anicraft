@@ -50,6 +50,8 @@ frames, the keyboard menu bar, the system's contrast setting); the rules for con
   (Ctrl+Alt+Shift+G) or **Add Guide** lists the scene's guides by direction and position. Type a
   new position or delete a guide there, or add one with the direction, position and **Add
   guide**. The rulers are named *Horizontal ruler* and *Vertical ruler*.
+* **The colour picker's swatches.** Tab to the palette, move from swatch to swatch with the
+  arrow keys, and pick with **Enter** or **Space**.
 * **The timeline from the keyboard.** With the timeline focused, **Left** and **Right** move
   the playhead a frame, and **Up** and **Down** move to the layer above or below.
   * Each move is announced: "Frame 12 · Ball · Frames 1–24: keyframe · motion tween".
@@ -91,7 +93,8 @@ UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux.
 * **The active layer's frames are a list** under its frame grid, one item per keyframe span:
   "Frames 1–24: keyframe · motion tween · label “walk” · sound · actions".
   * The span under the playhead is marked selected.
-  * Activating a span moves the playhead to it.
+  * Activating a span is a click on its first frame: the playhead moves there, and the frame
+    and its artwork are selected.
 * The status bar is a live region: after an action a screen reader reads its result ("Deleted
   layer — Ctrl+Z to undo") without moving focus.
 * A test (`a11y::tests`) runs the whole interface without a window and fails if any

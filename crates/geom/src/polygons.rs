@@ -112,6 +112,27 @@ pub fn union(loops: Vec<Vec<Vec2>>) -> Vec<Vec<Vec2>> {
     loops.simplify_shape(FillRule::NonZero).into_iter().flatten().filter(|l| l.len() >= 3).collect()
 }
 
+/// The union of several sets of loops, each set taken as a region of its own before the sets
+/// are united. A set's loops may wind either way (a fill with the winding it was drawn with,
+/// a stroke outline reflected by a mirrored transform): united loop by loop, a loop wound
+/// against another would cancel it under the non-zero rule instead of adding to it. Each set's
+/// own union has outlines that all wind the same way, so the regions unite as they should.
+pub fn union_sets(sets: Vec<Vec<Vec<Vec2>>>) -> Vec<Vec<Vec2>> {
+    let regions = sets.into_iter().flat_map(region).collect();
+    union(regions)
+}
+
+/// The region of `loops` alone under the non-zero rule, as outlines that wind the way
+/// [`union_sets`] needs (always through the simplification, never the convex shortcut of
+/// [`union`], which keeps a loop's winding as it came).
+fn region(mut loops: Vec<Vec<Vec2>>) -> Vec<Vec<Vec2>> {
+    loops.retain(|l| l.len() >= 3 && l.iter().all(|p| p.is_finite()));
+    if loops.is_empty() || loops.iter().flatten().any(|p| p.x.abs() > MAX_COORDINATE || p.y.abs() > MAX_COORDINATE) {
+        return loops;
+    }
+    loops.simplify_shape(FillRule::NonZero).into_iter().flatten().filter(|l| l.len() >= 3).collect()
+}
+
 /// The area inside `loops` under the non-zero rule when they don't overlap (as [`union`]
 /// returns them): the sum of their signed areas, holes counting against.
 pub fn area(loops: &[Vec<Vec2>]) -> f64 {
@@ -128,6 +149,28 @@ mod tests {
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn a_set_wound_against_another_still_adds_to_it() {
+        // Two overlapping squares, one wound the other way: the union is the same region as
+        // with both wound alike, and the loops are not cancelled where they overlap.
+        let (a, b) = (rect(0.0, 0.0, 10.0, 10.0), rect(5.0, 5.0, 15.0, 15.0));
+        let mut b_rev = b.clone();
+        b_rev.reverse();
+        let same = union(vec![a.clone(), b.clone()]);
+        let mixed = union_sets(vec![vec![a.clone()], vec![b_rev.clone()]]);
+        assert!(close(area(&mixed), area(&same), 1e-3), "{} vs {}", area(&mixed), area(&same));
+        // A hole wound against its outer loop is a hole, and a set reflected onto the other
+        // side of the outline is the same union too.
+        let mut hole = rect(2.0, 2.0, 4.0, 4.0);
+        hole.reverse();
+        let holed = union_sets(vec![vec![a.clone(), hole]]);
+        assert!(close(area(&holed), 96.0, 1e-3), "{}", area(&holed));
+        // `b` reflected in x = 10 covers the same square, wound the other way.
+        let mirrored: Vec<Vec2> = b.iter().map(|p| Vec2::new(20.0 - p.x, p.y)).collect();
+        let mirrored_set = union_sets(vec![vec![a.clone()], vec![mirrored]]);
+        assert!(close(area(&mirrored_set), area(&same), 1e-3), "{}", area(&mirrored_set));
     }
 
     #[test]

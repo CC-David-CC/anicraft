@@ -5,7 +5,7 @@
 
 use crate::params::*;
 use crate::recovery::{self, RecoveryMeta};
-use crate::{CommandSpec, EngineError, Result, Session};
+use crate::{CommandSpec, EngineError, Result, Session, format};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -64,17 +64,29 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"dir": dir.display().to_string(), "documents": found.iter().map(recovery::Entry::to_json).collect::<Vec<_>>()}))
 }
 
-/// Opens an autosaved copy as the document: unsaved, with its original path remembered so Save
-/// goes back there, unless that file was saved after the copy was made (then Save asks for a
-/// name, so newer work on disk is never replaced by older recovered work).
+/// Opens an autosaved copy as unsaved work. Save goes to the original path when the description
+/// matches the copy and the original has not been saved since. Otherwise Save asks for a name.
 fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = dir(p)?;
     let id = str_req(p, "session")?;
-    let entry = recovery::find(&dir, id)?;
-    let newer = entry.original_is_newer();
     let (doc, meta) = recovery::load(&dir, id)?;
-    let path = if newer { None } else { meta.original.clone() };
+    // One reading of the original decides both whether it changed since the copy was written and
+    // the state Save may replace, so a change between two reads can't be adopted as the baseline.
+    // A file that is gone has nothing to replace, and one that matches the copy's baseline is kept.
+    // Anything else, or a file that can't be read, drops the path rather than replacing it unchecked.
+    let (path, disk) = match meta.original.as_ref() {
+        None => (None, None),
+        Some(original) => match format::disk_state_at(original) {
+            Ok(format::DiskState::Absent) => (Some(original.clone()), Some(format::DiskState::Absent)),
+            Ok(format::DiskState::Present(now)) if meta.original_fingerprint.as_ref() == Some(&now) => {
+                (Some(original.clone()), Some(format::DiskState::Present(now)))
+            }
+            _ => (None, None),
+        },
+    };
+    let newer = meta.original.is_some() && path.is_none();
     s.replace_document(doc, path);
+    s.disk_state = disk;
     s.mark_unsaved();
     let mut info = s.info();
     info["recovered"] = json!(id);
@@ -97,7 +109,8 @@ fn autosave(s: &mut Session, p: &Value) -> Result<Value> {
         Some(id) => id.to_string(),
         None => format!("headless-{}", std::process::id()),
     };
-    let meta = RecoveryMeta::describe(&id, &s.doc, s.path.as_deref());
+    let mut meta = RecoveryMeta::describe(&id, &s.doc, s.path.as_deref());
+    meta.original_fingerprint = s.original_fingerprint();
     let st = recovery::write(&dir, &id, &s.doc, &meta)?;
     Ok(json!({
         "session": id,

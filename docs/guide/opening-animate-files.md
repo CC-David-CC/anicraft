@@ -179,8 +179,9 @@ any other Animate file, untitled, so saving asks for a new `.anicraft` name.
 ## Lottie animations
 
 AniCraft also opens **Lottie** animations, the JSON files many web and app animations are
-shipped as, and **dotLottie** (`.lottie`) archives. Choose **File › Open…** and pick the `.json`
-or `.lottie` file. As with an Animate file, it opens as a new document with no AniCraft file
+shipped as, and **dotLottie** (`.lottie`) archives. A `.json` file counts as Lottie by its
+structure, wherever its layers fall in the file, so a Lottie file with large embedded assets opens.
+Choose **File › Open…** and pick the `.json` or `.lottie` file. As with an Animate file, it opens as a new document with no AniCraft file
 yet, so Save asks for an `.anicraft` name and the original is never overwritten.
 
 What you get is something you can keep editing, not a picture of each frame:

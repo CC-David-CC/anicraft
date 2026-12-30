@@ -16,7 +16,7 @@
 //! ([`Headless`]), and the bridge sends its roots with every call for the app to apply.
 
 use anicraft_engine::access::Roots;
-use anicraft_engine::{Session, commands};
+use anicraft_engine::{EngineError, Session, commands};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -134,22 +134,39 @@ pub fn text_result(v: &Value, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
+/// A failed command's text: its message, or with a report, the message and the report.
+fn failure_value(message: String, report: Option<Value>) -> Value {
+    match report {
+        Some(report) => json!({"error": message, "report": report}),
+        None => Value::String(message),
+    }
+}
+
 /// Where tools run: a session, and how a command runs on it. The headless server uses the
 /// [`Session`] itself; the desktop app runs commands through its own follow-up (the status
 /// line, the view a new document resets), as for the person's own edits.
 pub trait Host {
     fn session(&self) -> &Session;
-    /// Runs one command; the error is the engine's message.
-    fn execute(&mut self, id: &str, params: &Value) -> Result<Value, String>;
+    /// Runs one command; the error is the engine's, with a failed publish's report.
+    fn execute(&mut self, id: &str, params: &Value) -> Result<Value, EngineError>;
 }
 
 impl Host for Session {
     fn session(&self) -> &Session {
         self
     }
-    fn execute(&mut self, id: &str, params: &Value) -> Result<Value, String> {
-        Session::execute(self, id, params).map_err(|e| e.to_string())
+    fn execute(&mut self, id: &str, params: &Value) -> Result<Value, EngineError> {
+        Session::execute(self, id, params)
     }
+}
+
+/// A failed command as a tool reports it: the message, and the report of a publish that failed
+/// (its files and each format's outcome), so the assistant sees both.
+pub(crate) type Failed = (String, Option<Value>);
+
+/// `id: message` for a failed command, with its report when there is one.
+pub(crate) fn failed(id: &str, e: &EngineError) -> Failed {
+    (format!("{id}: {e}"), e.report().cloned())
 }
 
 /// Whether a tool can change the document (the app holds these back while the person is in
@@ -187,14 +204,14 @@ pub fn call_tool<H: Host + ?Sized>(h: &mut H, name: &str, args: &Value) -> Resul
 /// correct them); only malformed calls are protocol errors. With `roots`, each command reads
 /// and writes files inside them only (ADR 0124).
 pub fn call_tool_in<H: Host + ?Sized>(h: &mut H, name: &str, args: &Value, roots: Option<&Arc<Roots>>) -> Result<Value, String> {
-    let run = |h: &mut H, step: &Value| -> Result<Value, String> {
-        let id = step.get("command").and_then(Value::as_str).ok_or("missing \"command\"")?;
+    let run = |h: &mut H, step: &Value| -> Result<Value, Failed> {
+        let id = step.get("command").and_then(Value::as_str).ok_or_else(|| ("missing \"command\"".to_string(), None))?;
         let params = step.get("params").cloned().unwrap_or_else(|| json!({}));
         if !params.is_object() {
-            return Err(format!("{id}: \"params\" must be an object"));
+            return Err((format!("{id}: \"params\" must be an object"), None));
         }
-        crate::refuse_remote_ffmpeg(id, &params).map_err(|e| format!("{id}: {e}"))?;
-        crate::execute_in(roots, || h.execute(id, &params)).map_err(|e| format!("{id}: {e}"))
+        crate::refuse_remote_ffmpeg(id, &params).map_err(|e| (format!("{id}: {e}"), None))?;
+        crate::execute_in(roots, || h.execute(id, &params)).map_err(|e| failed(id, &e))
     };
     Ok(match name {
         "anicraft_commands" => {
@@ -215,7 +232,7 @@ pub fn call_tool_in<H: Host + ?Sized>(h: &mut H, name: &str, args: &Value, roots
                 let s = h.session();
                 text_result(&json!({"result": v, "revision": s.revision, "frame": s.frame, "scene": s.scene}), false)
             }
-            Err(e) => text_result(&Value::String(e), true),
+            Err((message, report)) => text_result(&failure_value(message, report), true),
         },
         "anicraft_run_script" => {
             let steps = args.get("steps").and_then(Value::as_array).ok_or("\"steps\" must be an array")?;
@@ -226,7 +243,13 @@ pub fn call_tool_in<H: Host + ?Sized>(h: &mut H, name: &str, args: &Value, roots
             for (i, step) in steps.iter().enumerate() {
                 match run(h, step) {
                     Ok(v) => results.push(v),
-                    Err(e) => return Ok(text_result(&json!({"failed_step": i + 1, "error": e, "done": results}), true)),
+                    Err((message, report)) => {
+                        let mut body = json!({"failed_step": i + 1, "error": message, "done": results});
+                        if let Some(report) = report {
+                            body["report"] = report;
+                        }
+                        return Ok(text_result(&body, true));
+                    }
                 }
             }
             let s = h.session();

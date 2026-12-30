@@ -304,6 +304,118 @@ fn motion_guides_steer_tweens_and_their_artwork_is_marked() {
 }
 
 #[test]
+fn guide_layers_inside_symbols_only_show_when_editing_that_symbol() {
+    // Nested child symbol: one normal shape near x = 20 and one guide shape far out at x = 900.
+    let inner_id = SymbolId(98);
+    let mut inner_guide = Layer::new(LayerId(30), "Inner Guide");
+    inner_guide.kind = LayerKind::Guide;
+    push(&mut inner_guide, 0, shape_el(31, 900.0));
+    let mut inner_art = Layer::new(LayerId(32), "Inner Art");
+    push(&mut inner_art, 0, shape_el(33, 20.0));
+    let inner_sym = Symbol { id: inner_id, name: "Inner".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(inner_guide), Arc::new(inner_art)] } };
+
+    // Parent symbol: plain guide (x = 500), motion guide (L-path), guided tweened box, and normal
+    // layer holding both a plain shape and an instance of `inner_sym`.
+    let sym_id = SymbolId(99);
+    let mut plain_guide = Layer::new(LayerId(40), "Sketch");
+    plain_guide.kind = LayerKind::Guide;
+    plain_guide.keyframe_mut(0).unwrap().duration = 11;
+    push(&mut plain_guide, 0, shape_el(41, 500.0));
+
+    let mut motion_guide = Layer::new(LayerId(42), "Path");
+    motion_guide.kind = LayerKind::Guide;
+    let mut l = Path::new();
+    l.move_to(Vec2::new(0.0, 0.0)).line_to(Vec2::new(100.0, 0.0)).line_to(Vec2::new(100.0, 100.0));
+    let mut line = Shape::filled(l, Paint::Solid(Rgba::BLACK)).with_stroke(Rgba::BLACK, 1.0);
+    line.fill = None;
+    motion_guide.keyframe_mut(0).unwrap().duration = 11;
+    push(&mut motion_guide, 0, Element { id: ElementId(43), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::default(), kind: ElementKind::Shape(line) });
+
+    let mut guided = Layer::new(LayerId(44), "Rider");
+    guided.parent = Some(LayerId(42));
+    let mut k0 = Keyframe::new(0, 10);
+    k0.elements.push(Arc::new(shape_el(45, 0.0)));
+    k0.tween = Some(Tween { easing: Easing::Linear, ..Default::default() });
+    let mut k1 = Keyframe::new(10, 1);
+    k1.elements.push(Arc::new(Element { transform: Affine::translate(100.0, 100.0), ..shape_el(45, 0.0) }));
+    guided.keyframes = vec![Arc::new(k0), Arc::new(k1)];
+
+    let mut art = Layer::new(LayerId(46), "Art");
+    art.keyframe_mut(0).unwrap().duration = 11;
+    push(&mut art, 0, shape_el(47, 0.0));
+    push(
+        &mut art,
+        0,
+        Element {
+            id: ElementId(48),
+            name: String::new(),
+            transform: Affine::IDENTITY,
+            color: ColorEffect::default(),
+            kind: ElementKind::Symbol { symbol: inner_id, loop_mode: crate::LoopMode::Loop, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new(), pivot: None },
+        },
+    );
+
+    let sym = Symbol {
+        id: sym_id,
+        name: "Outer".into(),
+        kind: SymbolKind::Graphic,
+        linkage: None,
+        scale_grid_kept: None,
+        scale_grid: None,
+        timeline: Timeline { layers: vec![Arc::new(plain_guide), Arc::new(motion_guide), Arc::new(guided), Arc::new(art)] },
+    };
+
+    let mut d = Document::default();
+    d.library.push(Arc::new(inner_sym));
+    d.library.push(Arc::new(sym));
+    let inst = Element {
+        id: ElementId(60),
+        name: String::new(),
+        transform: Affine::IDENTITY,
+        color: ColorEffect::default(),
+        kind: ElementKind::Symbol { symbol: sym_id, loop_mode: crate::LoopMode::Loop, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new(), pivot: None },
+    };
+    layer0(&mut d).keyframe_mut(0).unwrap().duration = 11;
+    push(layer0(&mut d), 0, inst.clone());
+
+    // Evaluated from the scene (stage and export): neither the symbol's plain/motion guides nor
+    // the nested symbol's guide appear, while the symbol's normal artwork does.
+    for dl in [evaluate_scene(&d, 0, 0), evaluate(&d, 0)] {
+        assert!(!dl.items.is_empty());
+        assert!(dl.items.iter().all(|i| !i.guide), "nested guide layers must not appear on the scene");
+        assert!(dl.items.iter().all(|i| i.transform.translation().x < 200.0), "guide artwork at x = 500/900 must be absent");
+    }
+    // The guided layer inside the symbol still follows its motion guide's corner at frame 5.
+    let mid = evaluate_scene(&d, 0, 5);
+    assert!(mid.items.iter().all(|i| !i.guide));
+    assert!(mid.items.iter().any(|i| i.transform.translation().x > 90.0 && i.transform.translation().y.abs() < 1.0), "guided tween still follows the motion guide");
+    // Static symbol bounds exclude the internal guide layers too.
+    assert!(inst.bounds(&d).max.x < 200.0);
+
+    // Evaluated with the symbol as the edit root: its own guides show, nested guides stay hidden.
+    let own = evaluate_timeline(&d, &d.symbol(sym_id).unwrap().timeline, 0);
+    assert!(own.items.iter().any(|i| i.element == ElementId(41) && i.guide), "own plain guide shows");
+    assert!(own.items.iter().any(|i| i.element == ElementId(43) && i.guide), "own motion guide shows");
+    assert!(own.items.iter().any(|i| i.element == ElementId(47) && !i.guide), "own normal artwork shows");
+    assert!(own.items.iter().all(|i| i.transform.translation().x < 800.0), "nested symbol's guide stays hidden");
+
+    // Hiding the symbol's plain guide layer hides it when editing the symbol too.
+    let mut hidden = d.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut hidden.library[1]).timeline.layers[0]).visible = false;
+    let own_hidden = evaluate_timeline(&hidden, &hidden.symbol(sym_id).unwrap().timeline, 0);
+    assert!(own_hidden.items.iter().all(|i| i.element != ElementId(41)));
+    assert!(own_hidden.items.iter().any(|i| i.element == ElementId(43) && i.guide));
+
+    // A symbol instance placed on the scene's own guide layer draws its normal artwork as guide
+    // artwork, but still hides its internal guide layers.
+    let mut on_scene_guide = d.clone();
+    layer0(&mut on_scene_guide).kind = LayerKind::Guide;
+    let sg = evaluate_scene(&on_scene_guide, 0, 0);
+    assert!(!sg.items.is_empty() && sg.items.iter().all(|i| i.guide));
+    assert!(sg.items.iter().all(|i| i.transform.translation().x < 200.0));
+}
+
+#[test]
 fn movie_clips_play_their_own_timeline_graphics_keep_step_buttons_hold_up() {
     // A 4-frame symbol: a box at x = 10·frame.
     let sid = SymbolId(99);
@@ -733,10 +845,13 @@ fn raw_stroke_runs_with_different_colour_effects_keep_them_in_a_shape_tween() {
     let strokes: Vec<_> = list.items.iter().filter(|i| i.stroke.is_some()).collect();
     assert_eq!(list.items.len(), 2);
     assert_eq!(strokes.len(), 2);
-    // The run that the tween shrinks away (element 2) keeps its alpha; the first keeps none.
+    // The run that the tween shrinks away (element 2) keeps its alpha on the item: a lone
+    // merged piece needs no fade group, and grouping it would break its joins.
     let by = |e: u64| strokes.iter().find(|i| i.element == ElementId(e)).unwrap();
-    assert_eq!(by(2).color, ColorEffect::Alpha(0.5).transform(), "the later run lost its alpha");
+    assert_eq!(list.effective_alpha(by(2)), 0.5, "the later run lost its alpha");
+    assert_eq!(by(2).color, ColorEffect::Alpha(0.5).transform(), "the alpha is the item's");
     assert_eq!(by(1).color, ColorEffect::None.transform(), "the first run took the later run's colour");
+    assert_eq!(list.effective_alpha(by(1)), 1.0);
 }
 
 /// A plain black stroke 2 wide.
@@ -1164,4 +1279,138 @@ fn shapes_of_one_merged_drawing_join_the_one_before() {
     d.timeline_mut(0).layers.push(Arc::new(bottom));
     let joins: Vec<(u64, bool)> = evaluate(&d, 0).items.iter().map(|i| (i.element.0, i.joins)).collect();
     assert_eq!(joins, [(6, false), (7, true), (1, false), (2, true), (3, false), (4, false), (5, true)]);
+}
+
+#[test]
+fn a_symbol_instance_that_draws_nothing_still_ends_a_merged_run() {
+    // A raw fill, then an instance that emits no items (an empty symbol, as a hidden one is), then
+    // a raw shape: the shape must not join the fill across the instance. A visible instance between
+    // them (its items change the length) already breaks the run, and does here too.
+    let raw = |id| {
+        let mut e = shape_el(id, 0.0);
+        if let ElementKind::Shape(s) = &mut e.kind {
+            s.merge = true;
+        }
+        e
+    };
+    let instance = |id, sid| Element { id: ElementId(id), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::default(), kind: ElementKind::Symbol { symbol: sid, loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new(), pivot: None } };
+    // The library: an empty symbol (70) and one that draws a shape (73).
+    let mut drawn = Timeline::default();
+    let mut inner = Layer::new(LayerId(71), "inner");
+    push(&mut inner, 0, shape_el(72, 0.0));
+    drawn.layers.push(Arc::new(inner));
+    let library = [(70, Timeline::default()), (73, drawn)].map(|(id, timeline)| Arc::new(Symbol { id: SymbolId(id), name: String::new(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline }));
+    // Whether the raw shape after the instance (id 3) joins the raw fill before it (id 1).
+    let joins_across = |symbol: u64| {
+        let mut d = Document { library: library.to_vec(), ..Document::default() };
+        for e in [raw(1), instance(2, SymbolId(symbol)), raw(3)] {
+            push(layer0(&mut d), 0, e);
+        }
+        evaluate(&d, 0).items.iter().find(|i| i.element.0 == 3).is_some_and(|i| i.joins)
+    };
+    assert!(!joins_across(70), "a symbol instance that draws nothing ends the run");
+    assert!(!joins_across(73), "a symbol instance that draws something ends the run");
+}
+
+/// A filled, stroked shape at `alpha`, the artwork the fade-group tests draw.
+fn faded_object(id: u64, color: ColorEffect) -> Element {
+    let shape = Shape::filled(Path::rect(0.0, 0.0, 10.0, 10.0), Paint::Solid(Rgba::BLACK)).with_stroke(Rgba::BLACK, 2.0);
+    Element { id: ElementId(id), name: String::new(), transform: Affine::IDENTITY, color, kind: ElementKind::Shape(shape) }
+}
+
+/// A group of `members` under an alpha offset of `add` (and no multiplier).
+fn offset_group(id: u64, add: f32, members: Vec<Element>) -> Element {
+    let color = ColorEffect::Advanced(crate::ColorTransform { mul: [1.0; 4], add: [0.0, 0.0, 0.0, add] });
+    let members = members.into_iter().map(Arc::new).collect();
+    Element { id: ElementId(id), name: String::new(), transform: Affine::IDENTITY, color, kind: ElementKind::group(LayerId(id), members) }
+}
+
+#[test]
+fn offsets_that_cancel_between_nested_groups_still_fade_the_shape_as_one() {
+    // The ancestors' offsets cancel to zero when composed, so the shape's own half alpha fades
+    // it as one group, as the page does too.
+    let mut d = Document::default();
+    push(layer0(&mut d), 0, offset_group(1, 0.25, vec![offset_group(2, -0.25, vec![faded_object(3, ColorEffect::Alpha(0.5))])]));
+    let list = evaluate(&d, 0);
+    assert_eq!(list.groups.len(), 1, "{:?}", list.groups);
+    assert_eq!(list.items[0].group, Some(0));
+    assert!((list.groups[0].alpha - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn a_direct_child_offset_keeps_its_paints_apart() {
+    // The group's offset is cancelled by the shape's own, which is nonzero: no fade group.
+    let own = ColorEffect::Advanced(crate::ColorTransform { mul: [1.0, 1.0, 1.0, 0.5], add: [0.0, 0.0, 0.0, -0.25] });
+    let mut d = Document::default();
+    push(layer0(&mut d), 0, offset_group(1, 0.25, vec![faded_object(2, own)]));
+    let list = evaluate(&d, 0);
+    assert!(list.groups.is_empty(), "{:?}", list.groups);
+    assert_eq!(list.items[0].group, None);
+}
+
+#[test]
+fn an_inherited_offset_keeps_the_composed_alpha_of_a_shape() {
+    // A 0.2 offset above a half-alpha shape: 0.7 on the item, and no fade group that would
+    // clamp the shape to full before fading it to 0.5.
+    let mut d = Document::default();
+    push(layer0(&mut d), 0, offset_group(1, 0.2, vec![faded_object(2, ColorEffect::Alpha(0.5))]));
+    let list = evaluate(&d, 0);
+    assert!(list.groups.is_empty(), "{:?}", list.groups);
+    assert!((list.effective_alpha(&list.items[0]) - 0.7).abs() < 1e-4, "{}", list.effective_alpha(&list.items[0]));
+}
+
+#[test]
+fn a_faded_group_keeps_an_inherited_offset_on_each_member() {
+    // The offset above a half-alpha group is 0.2 on each member (0.5 + 0.2 = 0.7 on the
+    // shape's paints), not clamped to full before the group fades it to 0.5.
+    let mut d = Document::default();
+    let faded = Element {
+        id: ElementId(2),
+        name: String::new(),
+        transform: Affine::IDENTITY,
+        color: ColorEffect::Alpha(0.5),
+        kind: ElementKind::group(LayerId(2), vec![Arc::new(faded_object(3, ColorEffect::None))]),
+    };
+    push(layer0(&mut d), 0, offset_group(1, 0.2, vec![faded]));
+    let list = evaluate(&d, 0);
+    assert!(list.groups.is_empty(), "{:?}", list.groups);
+    assert!(!list.items.is_empty());
+    for item in &list.items {
+        assert!((list.effective_alpha(item) - 0.7).abs() < 1e-4, "{}", list.effective_alpha(item));
+    }
+}
+
+/// A raw piece of a drawing: a filled shape merged with its neighbours, at `alpha`.
+fn raw_piece(id: u64, x: f32, alpha: f32) -> Element {
+    let mut shape = Shape::filled(Path::rect(x, 0.0, 10.0, 10.0), Paint::Solid(Rgba::BLACK));
+    shape.merge = true;
+    Element { id: ElementId(id), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::Alpha(alpha), kind: ElementKind::Shape(shape) }
+}
+
+#[test]
+fn a_fade_run_does_not_continue_across_a_group() {
+    // Two raw pieces at half alpha, then a group holding two more at that alpha, then two after
+    // the group: a group's boundary ends the run, so each of the three pairs is a fade group of
+    // its own (a lone merged piece needs none: see `LayerCtx::next_fade` in eval.rs).
+    let mut d = Document::default();
+    let inner = vec![Arc::new(raw_piece(3, 20.0, 0.5)), Arc::new(raw_piece(4, 30.0, 0.5))];
+    let group = Element {
+        id: ElementId(2),
+        name: String::new(),
+        transform: Affine::IDENTITY,
+        color: ColorEffect::None,
+        kind: ElementKind::group(LayerId(2), inner),
+    };
+    push(layer0(&mut d), 0, raw_piece(1, 0.0, 0.5));
+    push(layer0(&mut d), 0, raw_piece(5, 10.0, 0.5));
+    push(layer0(&mut d), 0, group);
+    push(layer0(&mut d), 0, raw_piece(6, 40.0, 0.5));
+    push(layer0(&mut d), 0, raw_piece(7, 50.0, 0.5));
+    let list = evaluate(&d, 0);
+    let groups: Vec<Option<u32>> = list.items.iter().map(|i| i.group).collect();
+    assert_eq!(groups.len(), 6, "{groups:?}");
+    assert!(groups.iter().all(Option::is_some), "{groups:?}");
+    assert!(groups[0] == groups[1] && groups[2] == groups[3] && groups[4] == groups[5], "{groups:?}");
+    assert!(groups[0] != groups[2] && groups[2] != groups[4] && groups[0] != groups[4], "{groups:?}");
+    assert_eq!(list.groups.len(), 3, "{:?}", list.groups);
 }

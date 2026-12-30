@@ -41,6 +41,21 @@ Some things open in windows of their own, which stay open while you work:
 **Window › Actions** (**F9**) opens the Actions panel floating in a window of its own (see
 [Interactivity](interactivity.md)); you can dock it like any other panel.
 
+## Choosing tools from a group
+
+A corner triangle marks a button that holds several tools. Click the face to select
+the displayed tool. Click the triangle, right-click, or hold the button to open its
+choices. While holding, drag over a choice and release to select it. Releasing on the
+original button or outside the menu dismisses it. A triangle click or right-click
+keeps the menu open for a separate selection. With the button focused, the Menu key or
+Shift+F10 opens its choices. Use Up and Down to move between tools, Enter to choose,
+and Escape to close the menu.
+
+Each group remembers the last tool you chose, including tools chosen by shortcut.
+Its choice stays when you restart AniCraft. The active group always shows the tool
+you are using. Snap to Objects and the fill and stroke
+swatches stay available while the tool buttons scroll.
+
 ## Arranging panels and workspaces
 
 Every panel can go anywhere: Tools, Properties, Align, Colour, Swatches, Library, Movie
@@ -118,7 +133,8 @@ Properties changes with what you're doing, from top to bottom:
   selected, the title says how many ("6 elements on 4 layers"). A row whose value differs
   between them says **mixed**, and changing it sets them all.
 * **Document**, when nothing is selected: the stage size, the frame rate and the stage
-  colour. **Modify › Document Settings** changes them too.
+  colour. **Modify › Document Settings** changes them too, as does right-clicking an empty spot
+  of the stage.
 * **Frame**: the keyframe at the playhead, its label, its tween and its sound.
 
 Changes show on the stage as you drag a value, and each drag is a single undo step.
@@ -198,7 +214,7 @@ and **Enter** to run it. Installed plug-ins show up here too.
 
 It's the fastest way to reach anything when you don't remember which menu it lives in.
 
-For a list of every shortcut, choose **Help › Keyboard Shortcuts** (**Ctrl+Alt+Shift+K**). That sheet also
+For a list of every shortcut, choose **Edit › Keyboard Shortcuts** (**Ctrl+Alt+Shift+K**). That sheet also
 lets you change them (see [Preferences, shortcuts and accessibility](preferences-shortcuts-accessibility.md)).
 
 ## Moving around the stage

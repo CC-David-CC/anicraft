@@ -15,7 +15,7 @@
 use crate::a11y::Named;
 use crate::app::App;
 use crate::theme::{FORM_LABEL_DIALOG, T, TARGET, Type, form_note, form_row, text};
-use anicraft_engine::doc::publish::{FrameRange, PublishFormat, PublishProfile};
+use anicraft_engine::doc::publish::{FrameRange, MAX_KEYFRAME_INTERVAL, MAX_VIDEO_KBITS, MIN_VIDEO_KBITS, NeedsFfmpeg, PixelFormat, PublishFormat, PublishProfile, VideoContainer, VideoProblem, VideoProfile, VideoSettings};
 use anicraft_engine::publish::{self, Control, Outcome, Publisher, Report, Status};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -100,7 +100,7 @@ fn about(f: PublishFormat) -> &'static str {
         PublishFormat::Gif => tr_noop!("An animated GIF, with exact frame timing."),
         PublishFormat::Apng => tr_noop!("An animated PNG: full colour and real transparency, for the web and chat apps."),
         PublishFormat::Webp => tr_noop!("An animated WebP, lossless: full colour and real transparency, smaller than PNG."),
-        PublishFormat::Video => tr_noop!("WebM or MP4 video, made with your ffmpeg (ffmpeg.org)."),
+        PublishFormat::Video => tr_noop!("MP4 video, or WebM made with your ffmpeg (ffmpeg.org)."),
         PublishFormat::Lottie => tr_noop!("A Lottie animation (JSON) for web and apps."),
         PublishFormat::SpriteSheet => tr_noop!("Frames in a grid on one PNG, with a JSON frame map beside it."),
         PublishFormat::PngSequence => tr_noop!("One PNG per frame, in a folder."),
@@ -198,21 +198,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
     let Some(job) = app.publish.job.as_mut() else { return };
     let mut finished = false;
     match &mut job.runner {
-        Runner::Thread(rx) => {
-            while let Ok(m) = rx.try_recv() {
-                match m {
-                    Msg::Started(f) => job.running = Some(f),
-                    Msg::Done(o) => {
-                        job.running = None;
-                        job.done.push(*o);
-                    }
-                    Msg::Finished => finished = true,
-                }
-            }
-            if !finished && matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
-                finished = true; // the worker is gone: what it reported is the report
-            }
-        }
+        Runner::Thread(rx) => finished = drain_worker(rx, &mut job.running, &mut job.done),
         Runner::Here(p) => {
             // A frame shows which format runs before it runs (it holds this thread).
             match (job.running, p.current()) {
@@ -233,28 +219,61 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// Takes every message the worker has sent so far, in order: the format it started, the outcomes
+/// it finished (kept, in `done`), and whether the job is over. The job is over when the worker
+/// says so, or when it is gone (what it reported is the report).
+fn drain_worker(rx: &std::sync::mpsc::Receiver<Msg>, running: &mut Option<PublishFormat>, done: &mut Vec<Outcome>) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(Msg::Started(f)) => *running = Some(f),
+            Ok(Msg::Done(o)) => {
+                *running = None;
+                done.push(*o);
+            }
+            Ok(Msg::Finished) => return true,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return true,
+        }
+    }
+}
+
+/// The final status line of a publish, and whether it is an error. An archive that could not be
+/// made is always an error, and it comes first, so a failed download is never shown as success
+/// (the counts follow it).
+fn final_status(ok: usize, failed: usize, skipped: usize, cancelled: bool, files: usize, archive: Option<&str>) -> (String, bool) {
+    let counts = if cancelled {
+        trn!("Publish cancelled after {n} format", "Publish cancelled after {n} formats", ok)
+    } else if failed > 0 {
+        trn!("Published {n} format; {failed} failed. The report says why.", "Published {n} formats; {failed} failed. The report says why.", ok, failed = failed)
+    } else if skipped > 0 {
+        trn!("Published {n} format; {skipped} skipped (see the report)", "Published {n} formats; {skipped} skipped (see the report)", ok, skipped = skipped)
+    } else {
+        trn!("Published {n} format ({files} files)", "Published {n} formats ({files} files)", ok, files = files)
+    };
+    match archive {
+        Some(e) => (format!("{} {counts}", tr!("Could not make the archive: {e}", e = e)), true),
+        None => (counts, !cancelled && failed > 0),
+    }
+}
+
 fn finish(app: &mut App, job: Job) {
     let report = Report { outcomes: job.done };
     let files = report.files();
     app.s.published.extend(files.iter().cloned());
+    let mut archive = None;
     if crate::platform::WEB {
         // In a browser the files are in memory: they go to the downloads, in one ZIP when there
         // are several (ADR 0060).
         let (files, failed) = crate::platform::as_one_download(anicraft_engine::vfs::take_written(), Some(&job.name));
         crate::platform::deliver(files);
-        if let Some(e) = failed {
-            app.status_err(tr!("Could not make the archive: {e}", e = e));
-        }
+        archive = failed;
     }
     let (ok, failed, skipped) = (report.count(Status::Published), report.count(Status::Failed), report.count(Status::Skipped));
-    if report.count(Status::Cancelled) > 0 {
-        app.status_ok(trn!("Publish cancelled after {n} format", "Publish cancelled after {n} formats", ok));
-    } else if failed > 0 {
-        app.status_err(trn!("Published {n} format; {failed} failed. The report says why.", "Published {n} formats; {failed} failed. The report says why.", ok, failed = failed));
-    } else if skipped > 0 {
-        app.status_ok(trn!("Published {n} format; {skipped} skipped (see the report)", "Published {n} formats; {skipped} skipped (see the report)", ok, skipped = skipped));
+    let (text, is_error) = final_status(ok, failed, skipped, report.count(Status::Cancelled) > 0, files.len(), archive.as_deref());
+    if is_error {
+        app.status_err(text);
     } else {
-        app.status_ok(trn!("Published {n} format ({files} files)", "Published {n} formats ({files} files)", ok, files = files.len()));
+        app.status_ok(text);
     }
     app.publish.report = Some(report);
 }
@@ -416,6 +435,146 @@ fn plays_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, plays: u32) {
     });
 }
 
+/// A setting that is the encoder's own choice until a number is set.
+struct OptionalNumber<'a> {
+    key: &'a str,
+    label: &'a str,
+    /// The checkbox for "the encoder's choice".
+    unset: &'a str,
+    tip: &'a str,
+    value: Option<u32>,
+    /// The number the field starts at when the checkbox is turned off.
+    start: u32,
+    range: std::ops::RangeInclusive<u32>,
+    suffix: String,
+}
+
+/// A checkbox for the encoder's own choice, and the number beside it once it is off.
+fn optional_number(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, o: OptionalNumber<'_>) {
+    form_row(ui, FORM_LABEL_DIALOG, o.label, |ui| {
+        let mut auto = o.value.is_none();
+        // Named with its row, so the rows' "Automatic" boxes differ for a screen reader.
+        let name = tr!("{choice} ({row})", choice = o.unset, row = o.label);
+        if crate::theme::checkbox(ui, &mut auto, o.unset).named(&name).on_hover_text(o.tip).changed() {
+            set(app, f, o.key, if auto { Value::Null } else { json!(o.start) }, false);
+        }
+        if let Some(mut n) = o.value
+            // A value out of range (crf 60 after renaming a WebM to .mp4) stays as it is, for
+            // the note below to report, instead of being changed without a word.
+            && ui.add(egui::DragValue::new(&mut n).range(o.range).clamp_existing_to_range(false).suffix(o.suffix).speed(0.2)).named(o.label).on_hover_text(o.tip).changed()
+        {
+            set(app, f, o.key, json!(n), true);
+        }
+    });
+}
+
+/// Video encoder settings (#752): quality, a bitrate limit, keyframes, the H.264 profile and
+/// colour detail. Each is the encoder's own choice until set.
+fn encoding_rows(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, v: &VideoSettings) {
+    let e = v.encoding;
+    let name = anicraft_engine::publish::base(app.s.path.as_deref()).ok().map(|(_, n)| n);
+    let container = VideoContainer::of_output(&v.output, name.as_deref());
+    let kind = container.unwrap_or(VideoContainer::Mp4);
+    let fps = app.s.doc.stage.fps;
+    optional_number(app, ui, f, OptionalNumber { key: "crf", label: tr!("Quality"), unset: tr!("Automatic"), tip: tr!("Lower is better quality and a bigger file"), value: e.crf, start: kind.default_crf(), range: 0..=kind.max_crf(), suffix: String::new() });
+    optional_number(app, ui, f, OptionalNumber { key: "max_bitrate", label: tr!("Bitrate limit"), unset: tr!("None"), tip: tr!("About the most the video may take each second, sound not counted: an MP4 can go above it for a moment, a WebM aims to stay under it, and hard content can go above it"), value: e.max_bitrate, start: 8_000, range: MIN_VIDEO_KBITS..=MAX_VIDEO_KBITS, suffix: format!(" {}", tr!("kbit/s")) });
+    // Two seconds' worth of frames to start from.
+    let start = ((fps * 2.0).round() as u32).clamp(1, MAX_KEYFRAME_INTERVAL);
+    let tip = tr!("The most frames from one keyframe to the next. Video sites often ask for one every 2 to 5 seconds.");
+    optional_number(app, ui, f, OptionalNumber { key: "keyframe_interval", label: tr!("Keyframe every"), unset: tr!("Automatic"), tip, value: e.keyframe_interval, start, range: 1..=MAX_KEYFRAME_INTERVAL, suffix: format!(" {}", tr!("frames")) });
+    if let Some(k) = e.keyframe_interval
+        && fps > 0.0
+    {
+        form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("At least one keyframe every {seconds} s", seconds = format!("{:.2}", k as f32 / fps))));
+    }
+    // MP4 only; shown on a WebM too while one is set, so it can be taken off.
+    if container == Some(VideoContainer::Mp4) || e.h264_profile.is_some() {
+        let name = |p: Option<VideoProfile>| p.map_or_else(|| tr!("Automatic").to_string(), profile_name);
+        form_row(ui, FORM_LABEL_DIALOG, tr!("Profile"), |ui| {
+            egui::ComboBox::from_id_salt("publish_video_profile")
+                .selected_text(name(e.h264_profile))
+                .show_ui(ui, |ui| {
+                    for choice in std::iter::once(None).chain(VideoProfile::ALL.into_iter().map(Some)) {
+                        if ui.selectable_label(e.h264_profile == choice, name(choice)).clicked() {
+                            set(app, f, "h264_profile", choice.map_or(Value::Null, |p| json!(p.key())), false);
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(tr!("Which players can decode an MP4"))
+                .set_name(tr!("Profile"));
+        });
+    }
+    let colour = colour_name;
+    let current = e.pixel_format.unwrap_or_default();
+    form_row(ui, FORM_LABEL_DIALOG, tr!("Colour detail"), |ui| {
+        egui::ComboBox::from_id_salt("publish_video_pixel_format")
+            .selected_text(colour(current))
+            .show_ui(ui, |ui| {
+                for pf in PixelFormat::ALL {
+                    if ui.selectable_label(current == pf, colour(pf)).clicked() {
+                        // The default is kept as no setting, so files stay as they were.
+                        set(app, f, "pixel_format", if pf == PixelFormat::default() { Value::Null } else { json!(pf.key()) }, false);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(tr!("More colour detail makes a bigger file that fewer players read"))
+            .set_name(tr!("Colour detail"));
+    });
+    if container == Some(VideoContainer::Mp4) && e.needs_ffmpeg().is_none() {
+        form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("Automatic with AniCraft's own MP4 encoder: quality 14, High profile and a keyframe at least every 2 seconds. ffmpeg has its own.")));
+    }
+    if let Some(why) = e.problem(container) {
+        form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("Publish can't make this video yet: {why}", why = problem_text(why))).color(T.error));
+    } else if container == Some(VideoContainer::Mp4)
+        && let Some(why) = e.needs_ffmpeg()
+    {
+        form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("This MP4 needs ffmpeg on this computer, for {setting}.", setting = needs_ffmpeg_text(why))));
+    }
+}
+
+fn profile_name(p: VideoProfile) -> String {
+    match p {
+        VideoProfile::Baseline => tr!("Baseline (oldest phones)").to_string(),
+        VideoProfile::Main => tr!("Main").to_string(),
+        VideoProfile::High => tr!("High (most players)").to_string(),
+        VideoProfile::High422 => tr!("High 4:2:2").to_string(),
+        VideoProfile::High444 => tr!("High 4:4:4").to_string(),
+    }
+}
+
+fn colour_name(pf: PixelFormat) -> String {
+    match pf {
+        PixelFormat::Yuv420p => tr!("4:2:0 (every player)").to_string(),
+        PixelFormat::Yuv422p => tr!("4:2:2").to_string(),
+        PixelFormat::Yuv444p => tr!("4:4:4 (all colour detail)").to_string(),
+    }
+}
+
+/// The setting that sends an MP4 to ffmpeg, in the rows' own words.
+fn needs_ffmpeg_text(n: NeedsFfmpeg) -> String {
+    match n {
+        NeedsFfmpeg::Lossless => tr!("lossless video (quality 0)").to_string(),
+        NeedsFfmpeg::QualityAndLimit => tr!("a quality together with a bitrate limit").to_string(),
+        NeedsFfmpeg::Profile(p) => tr!("the {profile} profile", profile = profile_name(p)),
+        NeedsFfmpeg::Colour(pf) => tr!("{colour} colour detail", colour = colour_name(pf)),
+    }
+}
+
+/// Why Publish can't make the video, in the rows' own words.
+fn problem_text(p: VideoProblem) -> String {
+    match p {
+        VideoProblem::Crf { max, .. } => tr!("Quality goes up to {max} for this kind of video", max = max),
+        VideoProblem::Bitrate => tr!("the bitrate limit must be {min} to {max} kbit/s", min = MIN_VIDEO_KBITS, max = MAX_VIDEO_KBITS),
+        VideoProblem::KeyframeInterval => tr!("a keyframe must come every 1 to {max} frames", max = MAX_KEYFRAME_INTERVAL),
+        VideoProblem::ProfileColour { profile, pixel_format } => tr!("the {profile} profile can't hold {colour} colour detail", profile = profile_name(profile), colour = colour_name(pixel_format)),
+        VideoProblem::ProfileOnWebm => tr!("a WebM has no profile: choose Automatic, or end the name in .mp4").to_string(),
+        VideoProblem::LosslessProfile => tr!("Quality 0 is lossless, which only the High 4:4:4 profile holds").to_string(),
+        VideoProblem::LosslessLimit => tr!("Quality 0 is lossless and can't keep to a bitrate limit").to_string(),
+    }
+}
+
 /// Which movie frames: all of them, or from one to another (shown 1-based, as the timeline).
 fn range_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, r: FrameRange) {
     let total = app.s.doc.frame_count();
@@ -491,8 +650,9 @@ fn options(app: &mut App, ui: &mut egui::Ui, f: PublishFormat) {
         PublishFormat::Video => {
             range_row(app, ui, f, p.video.range);
             scale_row(app, ui, f, p.video.scale);
-            check(app, ui, f, "audio", p.video.audio, tr!("Include sound"), tr!("The movie's sounds: Opus in WebM, AAC in MP4"));
-            form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("End the name in .webm (VP9) or .mp4 (H.264). AniCraft uses the ffmpeg on this computer.")));
+            check(app, ui, f, "audio", p.video.audio, tr!("Include sound"), tr!("The movie's sounds: AAC in MP4, Opus in WebM"));
+            encoding_rows(app, ui, f, &p.video);
+            form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("End the name in .mp4 (H.264) or .webm (VP9). MP4 needs nothing else, unless its size, frame rate or a setting needs ffmpeg; WebM uses the ffmpeg on this computer.")));
         }
         PublishFormat::Lottie => {
             range_row(app, ui, f, p.lottie.range);
@@ -637,11 +797,7 @@ fn presets_row(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn save_presets(app: &mut App) {
-    if app.shot.is_none()
-        && let Err(e) = app.prefs.save()
-    {
-        app.status_err(tr!("Could not save preferences: {e}", e = e));
-    }
+    app.save_prefs();
 }
 
 /// Keeps the document's settings as the preset named in the field (replacing one of that name).
@@ -798,6 +954,13 @@ fn report_rows(ui: &mut egui::Ui, r: &Report) {
                     ui.add(egui::Label::new(text(Type::Caption, sentence(&crate::i18n::t_dyn(&o.message)))).wrap());
                 });
             }
+            if !o.warning.is_empty() && o.warning != o.message {
+                // Artwork was left out: the picture is partial, and the report says so.
+                ui.horizontal(|ui| {
+                    ui.add_space(128.0);
+                    ui.add(egui::Label::new(text(Type::Caption, sentence(&crate::i18n::t_dyn(&o.warning)))).wrap());
+                });
+            }
         }
     });
     if let Some(dir) = r.files().first().and_then(|f| f.parent()).filter(|d| !d.as_os_str().is_empty()) {
@@ -854,6 +1017,52 @@ mod tests {
         open_settings_from_report(&mut app);
         assert!(app.publish.open);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn outcome(format: PublishFormat, status: Status) -> Outcome {
+        Outcome { format, status, files: Vec::new(), message: String::new(), left_out: false, warning: String::new() }
+    }
+
+    #[test]
+    fn every_outcome_the_worker_sent_is_kept_even_when_it_arrives_with_the_end() {
+        // A Done that arrives between two receives used to be lost; the drain keeps every one.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Msg::Started(PublishFormat::Html)).unwrap();
+        tx.send(Msg::Done(Box::new(outcome(PublishFormat::Html, Status::Published)))).unwrap();
+        tx.send(Msg::Started(PublishFormat::Svg)).unwrap();
+        tx.send(Msg::Done(Box::new(outcome(PublishFormat::Svg, Status::Failed)))).unwrap();
+        tx.send(Msg::Finished).unwrap();
+        let (mut running, mut done) = (None, Vec::new());
+        assert!(drain_worker(&rx, &mut running, &mut done), "Finished ends the job");
+        let kept: Vec<Status> = done.iter().map(|o| o.status).collect();
+        assert_eq!(kept, [Status::Published, Status::Failed]);
+        assert_eq!(running, None, "the Done cleared the format that ran");
+    }
+
+    #[test]
+    fn a_worker_that_is_gone_finishes_the_job_and_keeps_what_it_sent() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Msg::Done(Box::new(outcome(PublishFormat::Gif, Status::Published)))).unwrap();
+        drop(tx);
+        let (mut running, mut done) = (None, Vec::new());
+        assert!(drain_worker(&rx, &mut running, &mut done));
+        assert_eq!(done.len(), 1);
+        // Nothing sent yet and the worker still there: the job goes on.
+        let (_tx2, rx2) = std::sync::mpsc::channel::<Msg>();
+        assert!(!drain_worker(&rx2, &mut running, &mut done));
+    }
+
+    #[test]
+    fn a_failed_archive_is_an_error_even_when_every_format_published() {
+        let (text, is_error) = final_status(2, 0, 0, false, 2, Some("disk full"));
+        assert!(is_error, "{text}");
+        assert!(text.contains("disk full") && text.contains("Published 2 formats"), "{text}");
+        let (text, is_error) = final_status(2, 0, 0, false, 2, None);
+        assert!(!is_error && text.starts_with("Published 2 formats"), "{text}");
+        let (_, is_error) = final_status(1, 1, 0, false, 1, None);
+        assert!(is_error, "a failed format is an error");
+        let (_, is_error) = final_status(0, 0, 1, true, 0, None);
+        assert!(!is_error, "a cancelled publish is not reported as an error here, as before");
     }
 
     #[test]

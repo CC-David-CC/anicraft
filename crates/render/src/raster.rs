@@ -222,15 +222,22 @@ impl Coverage {
     }
 }
 
+/// Coverage within this of whole counts as whole (the GPU's `fold` in fine.wgsl uses the same).
+const WHOLE: f32 = 1e-6;
+
 #[inline]
 fn fold(winding: f32, rule: FillRule) -> f32 {
-    match rule {
+    // An edge at a fractional x deposits its area in two cells that need not sum to exactly 1, so
+    // a pixel that is whole can come out a few ulps short. That shortfall would let what is under
+    // the pixel show through (a stroke over a fill reads as the fill's colour), so it snaps to whole.
+    let v = match rule {
         FillRule::NonZero => winding.abs().min(1.0),
         FillRule::EvenOdd => {
             let t = winding.abs() % 2.0;
             if t > 1.0 { 2.0 - t } else { t }
         }
-    }
+    };
+    if v >= 1.0 - WHOLE { 1.0 } else { v }
 }
 
 #[cfg(test)]

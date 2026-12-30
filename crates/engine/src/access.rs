@@ -301,6 +301,13 @@ pub fn check(path: &Path, access: Access) -> io::Result<()> {
     })
 }
 
+/// Whether `access` to `path` is allowed on this thread, without recording a refusal the way
+/// [`check`] does: for a question about a path the command may never go on to touch.
+pub(crate) fn permitted(path: &Path, access: Access) -> bool {
+    let Some(roots) = ACTIVE.with(|a| a.borrow().as_ref().map(|a| a.roots.clone())) else { return true };
+    crate::vfs::in_memory() || is_own(path) || roots.permit(path, access).is_ok()
+}
+
 /// Whether `path` is a temporary file of AniCraft's own ([`own`]).
 pub fn is_own(path: &Path) -> bool {
     OWN.with(|o| o.borrow().iter().any(|p| p == path))
@@ -323,6 +330,8 @@ use Access::{Read, Write};
 
 /// Every parameter that names a file or folder, by command, and what the command does there.
 /// `engine::tests` checks that no command with such a parameter is missing.
+/// `ffmpeg` is a program, not a file in the roots: under a policy any non-empty value is refused
+/// ([`check_params`]), so the program is the operator's (`ANICRAFT_FFMPEG`, else PATH).
 pub const PATH_PARAMS: &[(&str, &[(&str, Access)])] = &[
     ("file.new_from_template", &[("path", Read)]),
     ("file.open", &[("path", Read)]),
@@ -334,13 +343,13 @@ pub const PATH_PARAMS: &[(&str, &[(&str, Access)])] = &[
     ("file.templates", &[("folder", Read)]),
     ("file.import", &[("path", Read)]),
     ("file.import_to_library", &[("path", Read)]),
-    ("file.import_video", &[("path", Read)]),
-    ("file.video_info", &[("path", Read)]),
-    ("layer.set_video", &[("path", Read)]),
+    ("file.import_video", &[("path", Read), ("ffmpeg", Read)]),
+    ("file.video_info", &[("path", Read), ("ffmpeg", Read)]),
+    ("layer.set_video", &[("path", Read), ("ffmpeg", Read)]),
     ("file.drop", &[("path", Read), ("paths", Read)]),
     ("file.export_png", &[("path", Write)]),
     ("file.export_svg", &[("path", Write)]),
-    ("file.export_video", &[("path", Write)]),
+    ("file.export_video", &[("path", Write), ("ffmpeg", Read)]),
     ("file.export_sprite_sheet", &[("path", Write)]),
     ("file.export_png_sequence", &[("dir", Write)]),
     ("file.export_svg_sequence", &[("dir", Write)]),
@@ -423,6 +432,17 @@ pub const NOT_FILES: &[&str] = &[
     "data.list",
 ];
 
+/// `ffmpeg` param under a policy. Which program runs is operator configuration: a caller-supplied
+/// value, bare name or path, inside the roots or not, is refused before anything is started, so
+/// no path the caller names ever reaches spawn. Empty or whitespace-only is omitted, as
+/// `video::program` omits it, and the operator's `ANICRAFT_FFMPEG` or PATH is used.
+fn check_ffmpeg_param(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    Err("param 'ffmpeg': under automation roots binary selection is operator configuration: the assistant may not name the program; the operator sets ANICRAFT_FFMPEG or puts ffmpeg on PATH".into())
+}
+
 /// Checks the paths `params` gives command `id` against the policy in force (none: allowed).
 /// The error names the parameter and the roots.
 pub fn check_params(id: &str, params: &Value) -> Result<(), String> {
@@ -434,6 +454,9 @@ pub fn check_params(id: &str, params: &Value) -> Result<(), String> {
         let one = |v: &Value| -> Result<(), String> {
             // Not text: the command's own validation says so.
             let Some(text) = v.as_str() else { return Ok(()) };
+            if *key == "ffmpeg" {
+                return check_ffmpeg_param(text);
+            }
             check(Path::new(text), *access).map_err(|e| format!("param '{key}': {e}"))
         };
         match params.get(key) {
@@ -621,5 +644,9 @@ mod tests {
         assert!(check_params("file.drop", &serde_json::json!({"paths": [inside, outside]})).is_err());
         assert!(check_params("draw.rect", &serde_json::json!({"path": outside})).is_ok(), "not a file parameter");
         assert!(check_params("file.open", &serde_json::json!({"path": 7})).is_ok(), "the command refuses that itself");
+        let dest = s.0.join("out").join("a.webm").display().to_string();
+        let e = check_params("file.export_video", &serde_json::json!({"path": dest, "ffmpeg": "bash"})).unwrap_err();
+        assert!(e.starts_with("param 'ffmpeg':") && e.contains("ANICRAFT_FFMPEG"), "{e}");
+        assert!(check_params("file.export_video", &serde_json::json!({"path": dest})).is_ok(), "omitted: the operator's program");
     }
 }

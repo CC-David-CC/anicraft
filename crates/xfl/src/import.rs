@@ -21,7 +21,8 @@
 //! strokes, reflecting gradients, …). The self-authored corpus in `tests/corpus/` covers
 //! every feature listed here, with golden renders (ADR 0035).
 
-use crate::edges::{self, Edge};
+use crate::edges;
+use craft_xfl::edges::Edge;
 use crate::xml::{self, Element as X};
 use craft_xfl::filters::{Filter as NativeFilter, FilterKind as NativeFilterKind, FilterList as NativeFilterList, FilterSide as NativeFilterSide};
 use anicraft_doc::{
@@ -487,13 +488,30 @@ impl<'a> Builder<'a> {
         let Some(schema) = craft_xfl::shape::Shape::new(el) else { return };
         let m = parent.mul(&matrix(el));
         let merge = loose && !schema.is_drawing_object().unwrap_or(false);
-        let fills: Vec<(u32, Option<Paint>)> = schema.fills().map(|style| {
-            let paint = style.definition().and_then(|definition| paint(definition.element(), &self.bitmaps, &mut self.report));
-            (style.index().unwrap_or(0), paint)
+        // A style index is defined once per shape, by its first usable definition: the first one
+        // that converts to a paint (or stroke). An earlier definition that doesn't (an unknown
+        // kind, a missing bitmap, no definition element) doesn't consume the index, so a later
+        // usable one is kept. Once an index has its usable definition, later duplicates are not
+        // converted at all, so their skips are not counted for a style that is never drawn.
+        let mut usable_fills = HashSet::new();
+        let fills: Vec<(u32, Paint)> = schema.fills().filter_map(|style| {
+            let index = style.index().unwrap_or(0);
+            if usable_fills.contains(&index) {
+                return None;
+            }
+            let paint = style.definition().and_then(|definition| paint(definition.element(), &self.bitmaps, &mut self.report))?;
+            usable_fills.insert(index);
+            Some((index, paint))
         }).collect();
-        let strokes: Vec<(u32, Option<Stroke>)> = schema.strokes().map(|style| {
-            let stroke = style.definition().and_then(|definition| stroke(definition.element(), &self.bitmaps, &mut self.report));
-            (style.index().unwrap_or(0), stroke)
+        let mut usable_strokes = HashSet::new();
+        let strokes: Vec<(u32, Stroke)> = schema.strokes().filter_map(|style| {
+            let index = style.index().unwrap_or(0);
+            if usable_strokes.contains(&index) {
+                return None;
+            }
+            let stroke = style.definition().and_then(|definition| stroke(definition.element(), &self.bitmaps, &mut self.report))?;
+            usable_strokes.insert(index);
+            Some((index, stroke))
         }).collect();
         // Whatever of the outline doesn't come across is counted, never dropped quietly (ADR
         // 0133): a run the reader can't follow to its end, and a style an edge names that the
@@ -502,17 +520,26 @@ impl<'a> Builder<'a> {
         let edges: Vec<Edge> = schema.edges().map(|edge| {
             let parsed = edge.encoded_segments().map(edges::parse_runs).unwrap_or_default();
             unread = unread.saturating_add(parsed.unread);
-            Edge { fill_left: edge.fill_style0().unwrap_or(0), fill_right: edge.fill_style1().unwrap_or(0), stroke: edge.stroke_style().unwrap_or(0), segs: parsed.segs }
+            Edge { fill_left: edge.fill_style0().unwrap_or(0), fill_right: edge.fill_style1().unwrap_or(0), stroke: edge.stroke_style().unwrap_or(0), segments: parsed.segs }
         }).collect();
         self.report.skip_many("outline parts AniCraft couldn't read (left out)", unread);
-        let drawn = |e: &&Edge| !e.segs.is_empty();
-        let stray_strokes: BTreeSet<u32> = edges.iter().filter(drawn).map(|e| e.stroke).filter(|i| *i > 0 && !strokes.iter().any(|(index, _)| index == i)).collect();
+        let drawn = |e: &&Edge| !e.segments.is_empty();
+        // Every index the shape declares counts as defined, usable or not: an edge naming a style
+        // whose only definition was unusable is not a style the shape doesn't have.
+        let defined_fills: HashSet<u32> = schema.fills().map(|style| style.index().unwrap_or(0)).filter(|i| *i > 0).collect();
+        let defined_strokes: HashSet<u32> = schema.strokes().map(|style| style.index().unwrap_or(0)).filter(|i| *i > 0).collect();
+        let stray_strokes: BTreeSet<u32> = edges.iter().filter(drawn).map(|e| e.stroke).filter(|i| *i > 0 && !defined_strokes.contains(i)).collect();
         self.report.skip_many("strokes in a style their shape doesn't have (left out)", stray_strokes.len());
-        let stray_fills: BTreeSet<u32> = edges.iter().filter(drawn).flat_map(|e| [e.fill_left, e.fill_right]).filter(|i| *i > 0 && !fills.iter().any(|(index, _)| index == i)).collect();
+        let stray_fills: BTreeSet<u32> = edges.iter().filter(drawn).flat_map(|e| [e.fill_left, e.fill_right]).filter(|i| *i > 0 && !defined_fills.contains(i)).collect();
         self.report.skip_many("fills in a style their shape doesn't have (left out)", stray_fills.len());
+        // Each style's segments are gathered in one pass over the outline (craft-xfl).
+        let fill_segs = craft_xfl::edges::collect_fill_segments(&edges);
         for (index, p) in fills {
-            let (Some(p), true) = (p, index > 0) else { continue };
-            let (path, gaps) = edges::fill_region(&edges, index);
+            if index == 0 {
+                continue;
+            }
+            let (loops, gaps) = craft_xfl::edges::fill_region_loops(fill_segs.get(&index).map(Vec::as_slice).unwrap_or(&[]));
+            let path = edges::fill_path(&loops);
             // A fill's outline always closes in Animate's files; one that doesn't here has lost
             // a part. It is closed straight across, which can cover more than the fill did.
             self.report.skip_many("fills with a gap in their outline (closed straight across)", gaps);
@@ -520,9 +547,14 @@ impl<'a> Builder<'a> {
                 out.push(self.element(ElementKind::Shape(Shape { path: Arc::new(path), fill: Some(p), stroke: None, fill_rule: FillRule::EvenOdd, merge, warp: None, primitive: None }), m, ColorEffect::default()));
             }
         }
+        // Each stroke's edges are grouped in one pass, so no style rescans the whole outline.
+        let stroke_groups = craft_xfl::edges::group_strokes(&edges);
         for (index, s) in strokes {
-            let (Some(s), true) = (s, index > 0) else { continue };
-            let path = edges::stroke_path(&edges, index);
+            if index == 0 {
+                continue;
+            }
+            let runs = craft_xfl::edges::stroke_runs(stroke_groups.get(&index).into_iter().flatten().copied());
+            let path = edges::stroke_path(&runs);
             if !path.is_empty() {
                 out.push(self.element(ElementKind::Shape(Shape { path: Arc::new(path), fill: None, stroke: Some(s), fill_rule: FillRule::NonZero, merge, warp: None, primitive: None }), m, ColorEffect::default()));
             }

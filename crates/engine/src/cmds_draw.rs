@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("draw.line", "Line", "", None, "{x0, y0, x1, y1, stroke?, stroke_width?, profile? (a width profile name or [[t, left, right], ..]), cap?, join?, miter?, style?, dash?, dash_offset?, dot_spacing? (the line style, as stroke.set_style; default: the tool's), object? (true: a drawing object; default: Object Drawing, off: it merges with the raw shapes it touches)}", true, draw_line),
         c("draw.object_drawing", "Object Drawing", "", Some("J"), "{on?: bool} (default: toggle)", false, object_drawing),
         c("draw.snap_to_objects", "Snap to Objects", "View/Snapping", Some("Ctrl+Shift+/"), "{on?: bool} (default: toggle) dragged points and selections, and the points the Line, Rectangle, Oval, PolyStar and Pen tools draw, snap to points, lines and fill edges (while it is off, the `snap` params of element.translate, raw.move_point and draw.snap only snap to guides, the grid and pixels, as View › Guides, Grid and Snapping say)", false, snap_to_objects),
-        c("edit.select_all", "Select All", "Edit", Some("Ctrl+A"), "{}", false, select_all),
+        c("edit.select_all", "Select All", "Edit", Some("Ctrl+A"), "{layers?: [ids] (only the artwork on these layers, as selecting their frames on the timeline does; of several, never the camera's or an armature's)} every visible, unlocked layer's artwork at the playhead", false, select_all),
         c("edit.deselect", "Deselect All", "Edit", Some("Ctrl+Shift+A"), "{}", false, |s, _| {
             s.selection.clear();
             Ok(json!({"selected": 0}))
@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("edit.delete", "Clear", "Edit", Some("Delete"), "{} (on every layer with selected items)", true, delete_selection),
         c("edit.duplicate", "Duplicate", "Edit", Some("Ctrl+D"), "{dx?, dy?} (each copy on its original's layer)", true, |s, p| s.each_layer(true, |s| duplicate(s, p))),
         c("element.select", "Select Elements", "", None, "{ids: [..], add?: bool, toggle?: bool, layer?} selects elements on any visible, unlocked layer at the playhead (ids are unique; `layer` looks only there); `toggle` takes each one that is selected out of the selection and adds the others (Shift+Space on a stage element); the active layer becomes the first one's unless it has some of them", false, select),
-        c("element.pick", "Select at Point", "", None, "{x, y, add?: bool, view?: stage|camera} the topmost element there on a visible, unlocked layer; `add` (Shift) adds it to the selection, or lets go of it, on any layer; with `view: camera` the point is on the movie's picture as the camera shows it (each layer through its depth)", false, pick),
+        c("element.pick", "Select at Point", "", None, "{x, y, add?: bool, view?: stage|camera, slop?: number} the topmost element there on a visible, unlocked layer; slop adds hit tolerance in stage or camera output units (default 2); `add` (Shift) adds it to the selection, or lets go of it, on any layer; with `view: camera` the point is on the movie's picture as the camera shows it (each layer through its depth)", false, pick),
         c("element.translate", "Move", "", None, "{dx, dy, snap?, from?: [x, y]} moves the selection, on every layer; with `snap` (a distance) one of its corners or ends, or its box's corners or centre (the nearest to `from`), then snaps within that distance by the snap engine's priority (ADR 0076): a point, guide, line or fill edge of the rest, the grid, a whole pixel", true, translate),
         c("element.set_transform", "Transform", "", None, "{x?, y?, sx?, sy?, rotation? (degrees)} x and y place the registration point. A new scale or rotation alone is applied about a symbol instance's transformation point when it has one (modify.transformation_point), else about the registration point", true, |s, p| s.each_layer(true, |s| set_transform(s, p))),
         c("element.set_fill", "Fill Colour", "", None, "{color: \"#rrggbb\" | \"#rrggbbaa\" | null, or on: true | false, or alpha: 0..1 (alone: only the opacity of each selected solid fill, which keeps its colour; gradient and bitmap fills are left as they are → {changed})} (the alpha is the fill's own; 00 is a clear fill, not the same as null. on: false turns the fill off like null; on: true puts back the fill each shape had before, else the tool's fill colour. With only raw lines selected the fill goes to what they surround)", true, |s, p| s.each_layer(false, |s| set_fill(s, p))),
@@ -240,11 +240,24 @@ fn object_drawing(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ----- selection --------------------------------------------------------------------------
 
-/// Everything on every visible, unlocked layer at the playhead, as Animate's Select All.
-fn select_all(s: &mut Session, _: &Value) -> Result<Value> {
-    let layers: Vec<LayerId> = s.timeline().layers.iter().map(|l| l.id).collect();
+/// Everything on every visible, unlocked layer at the playhead, as Animate's Select All; with
+/// `layers`, on those alone (frames selected on the timeline, #1025).
+fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut layers: Vec<LayerId> = s.timeline().layers.iter().map(|l| l.id).collect();
+    let mut several = false;
+    if let Some(ids) = opt_u64_list(p, "layers")? {
+        let only: std::collections::HashSet<LayerId> = ids.into_iter().map(LayerId).collect();
+        if let Some(l) = only.iter().find(|l| !layers.contains(l)) {
+            return Err(EngineError::State(format!("no layer with id {}", l.0)));
+        }
+        layers.retain(|l| only.contains(l));
+        several = layers.len() > 1;
+    }
     let mut sel = Selection::default();
-    for l in layers.into_iter().filter(|l| s.gathers(*l)) {
+    // Of several given layers, the camera and armatures stay out even when active, so a range
+    // dragged up selects what it does dragged down.
+    let posed = |l: LayerId| s.timeline().layer(l).is_some_and(|l| matches!(l.kind, anicraft_doc::LayerKind::Camera | anicraft_doc::LayerKind::Armature));
+    for l in layers.into_iter().filter(|l| s.gathers(*l) && !(several && posed(*l))) {
         sel.extend_on(l, s.elements_on(l).iter().map(|e| e.id));
     }
     s.selection = sel;
@@ -315,7 +328,8 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
         Some("camera") => true,
         Some(v) => return Err(EngineError::Param(format!("unknown view '{v}' (stage or camera)"))),
     };
-    match if through { s.hit_test_camera(pt, 2.0) } else { s.hit_test(pt, 2.0) } {
+    let slop = opt_f32(p, "slop")?.unwrap_or(2.0).max(0.0);
+    match if through { s.hit_test_camera(pt, slop) } else { s.hit_test(pt, slop) } {
         Some((layer, el)) => {
             // Shift adds it to (or takes it from) the selection, whichever layers that is on.
             if add {

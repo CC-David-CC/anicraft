@@ -51,7 +51,7 @@ pub const BUILT_IN: &[(&str, &str, &str, &[&str], &str)] = &[
     ("gif", "file.export_gif", "Animated GIF", &["gif"], "path"),
     ("apng", "file.export_apng", "Animated PNG", &["png", "apng"], "path"),
     ("webp", "file.export_webp", "Animated WebP", &["webp"], "path"),
-    ("video", "file.export_video", "Video", &["webm", "mp4"], "path"),
+    ("video", "file.export_video", "Video", &["mp4", "webm"], "path"),
     ("lottie", "file.export_lottie", "Lottie animation", &["json"], "path"),
     ("html", "file.export_html", "HTML canvas", &["html"], "path"),
 ];
@@ -93,6 +93,13 @@ pub struct Job {
 
 /// Reads `file.export_plugin`'s params against the session: the plug-in and the job.
 pub fn plan(s: &Session, p: &Value) -> Result<(Arc<Plugin>, Job)> {
+    let path = PathBuf::from(str_req(p, "path")?.trim());
+    if path.as_os_str().is_empty() {
+        return Err(EngineError::Param("param 'path' is empty: name the file to write".into()));
+    }
+    // The desktop runs a plug-in export on its worker from here, not through the command
+    // dispatcher: the document guard runs here too, so neither path writes the document.
+    crate::confirm::guard_destinations(s, std::slice::from_ref(&path))?;
     let id = str_req(p, "format")?;
     let plugin = s.plugins.get(id).ok_or_else(|| {
         let ids: Vec<String> = exporters(s).iter().map(|p| p.id().to_string()).collect();
@@ -100,10 +107,6 @@ pub fn plan(s: &Session, p: &Value) -> Result<(Arc<Plugin>, Job)> {
     })?;
     if plugin.manifest().kind != Kind::Exporter {
         return Err(EngineError::State(format!("{} is not an exporter plug-in", plugin.manifest().name)));
-    }
-    let path = PathBuf::from(str_req(p, "path")?.trim());
-    if path.as_os_str().is_empty() {
-        return Err(EngineError::Param("param 'path' is empty: name the file to write".into()));
     }
     let last = s.doc.frame_count().saturating_sub(1);
     let from = opt_u32(p, "from")?.unwrap_or(0).min(last);

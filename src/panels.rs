@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 // ----- tools --------------------------------------------------------------------------------
 
 /// The Lucide icon for a tool.
-fn tool_icon(tool: Tool) -> Icon {
+pub(crate) fn tool_icon(tool: Tool) -> Icon {
     match tool {
         Tool::Select => Icon::Select,
         Tool::Subselect => Icon::Subselect,
@@ -77,94 +77,57 @@ pub enum ToolFlow {
 }
 
 pub fn tools(app: &mut App, ui: &mut egui::Ui, flow: ToolFlow) {
+    let align = if flow == ToolFlow::Row { egui::RectAlign::BOTTOM_START } else { egui::RectAlign::RIGHT_START };
+    tools_aligned(app, ui, flow, align);
+}
+
+pub(crate) fn tools_aligned(app: &mut App, ui: &mut egui::Ui, flow: ToolFlow, align: egui::RectAlign) {
     let area = ui.max_rect();
-    // Scrolls (wheel, or Tab to a tool) when a large interface scale leaves too little room.
-    // The margin is inside the scroll area, so focus rings drawn around a tool are not clipped.
     let hidden = egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
+    let gap = ui.spacing().item_spacing;
+    // The magnet and colour wells sit outside the scrolling region.
+    let items = |app: &mut App, ui: &mut egui::Ui| {
+        let grouped: Vec<_> = crate::tool_flyouts::SLOTS.iter()
+            .filter_map(|slot| crate::tool_flyouts::button(app, ui, slot, area, align))
+            .collect();
+        if app.tool_flyout.is_open(ui.ctx()) {
+            // Let a new group take the next press without exposing the stage to it.
+            ui.memory_mut(|m| {
+                for rect in grouped {
+                    m.allow_presses_in(rect);
+                }
+            });
+        }
+    };
     match flow {
         ToolFlow::Column => {
-            egui::ScrollArea::vertical().id_salt("tools").scroll_bar_visibility(hidden).show(ui, |ui| {
-                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| ui.vertical_centered(|ui| tool_items(app, ui, area, flow)));
+            let height = (ui.available_height() - 2.0 * (TOOL_BUTTON + gap.y) - 4.0).max(0.0);
+            egui::ScrollArea::vertical().id_salt("tools").max_height(height).scroll_bar_visibility(hidden).show(ui, |ui| {
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| ui.vertical_centered(|ui| items(app, ui)));
             });
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| ui.vertical_centered(|ui| tool_footer(app, ui)));
         }
         ToolFlow::Row => {
-            egui::ScrollArea::horizontal().id_salt("tools_row").scroll_bar_visibility(hidden).show(ui, |ui| {
-                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)).show(ui, |ui| ui.horizontal(|ui| tool_items(app, ui, area, flow)));
+            let width = (ui.available_width() - 2.0 * (TOOL_BUTTON + gap.x) - 4.0).max(0.0);
+            egui::ScrollArea::horizontal().id_salt("tools_row").max_width(width).scroll_bar_visibility(hidden).show(ui, |ui| {
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)).show(ui, |ui| ui.horizontal(|ui| items(app, ui)));
             });
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)).show(ui, |ui| ui.horizontal(|ui| tool_footer(app, ui)));
         }
         ToolFlow::Grid => {
-            egui::ScrollArea::vertical().id_salt("tools_grid").auto_shrink([false, false]).show(ui, |ui| {
+            let height = (ui.available_height() - TOOL_BUTTON - gap.y - 4.0).max(0.0);
+            egui::ScrollArea::vertical().id_salt("tools_grid").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-                    tool_items(app, ui, area, flow);
+                    items(app, ui);
                 });
             });
+            ui.horizontal(|ui| tool_footer(app, ui));
         }
     }
 }
 
-fn tool_items(app: &mut App, ui: &mut egui::Ui, area: Rect, flow: ToolFlow) {
-    for tool in Tool::ALL {
-        let (rect, resp) = ui.allocate_exact_size(vec2(TOOL_BUTTON, TOOL_BUTTON), Sense::click());
-        #[cfg(test)]
-        if tool == Tool::Hand {
-            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("test_hand_tool_rect"), rect));
-        }
-        let active = app.tool == tool;
-        // The active tool sits on a lighter gray block with a white icon; the rest are a
-        // step dimmer, so the one in hand stands out without colour.
-        let bg = if active {
-            T.active
-        } else if resp.hovered() {
-            T.header
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.painter().rect_filled(rect, T.rc(), bg);
-        let tint = if active { T.on_active } else if resp.hovered() { T.icon_hot } else { T.icon };
-        icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(TOOL_ICON, TOOL_ICON)), tool_icon(tool), tint);
-        // "Pen tool (P)": what the tooltip says first, and what a screen reader says.
-        let name = a11y::with_key(&tr!("{tool} tool", tool = crate::i18n::t(tool.label())), app.keymap.primary(crate::keymap::tool_id(tool)));
-        a11y::control(ui, &resp, Role::Button, &name, Some(active));
-        if active {
-            a11y::anchor(ui, a11y::Region::Tools, area, &resp);
-        }
-        // F1 over (or on) a tool's button: that tool's section of the guide (ADR 0096).
-        if resp.hovered() || resp.has_focus() {
-            crate::context_help::offer(app, ui.ctx(), crate::context_help::Subject::Tool(tool));
-        }
-        let resp = resp.on_hover_text(format!("{name}
-{}", crate::i18n::t(tool.hint())));
-        if resp.clicked() {
-            app.tool = tool;
-        }
-        // #457: the Hand tool's double-click uses the same fit as View > Fit in Window.
-        if tool == Tool::Hand && resp.double_clicked() {
-            app.view.fit = true;
-        }
-        // Animate: double-clicking the Eraser erases everything on the stage (it asks first).
-        if tool == Tool::Eraser && resp.double_clicked() {
-            crate::erasertool::erase_everything(app);
-        }
-        if matches!(tool, Tool::Width | Tool::Eraser | Tool::Line | Tool::Eyedropper) {
-            // Tool groups: select, draw by hand, shapes, view.
-            match flow {
-                ToolFlow::Column => {
-                    ui.add_space(3.0);
-                    let y = ui.cursor().top();
-                    ui.painter().line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0, T.border));
-                    ui.add_space(4.0);
-                }
-                ToolFlow::Row => {
-                    ui.add_space(3.0);
-                    let x = ui.cursor().left();
-                    ui.painter().line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, T.border));
-                    ui.add_space(4.0);
-                }
-                ToolFlow::Grid => ui.add_space(6.0),
-            }
-        }
-    }
+fn tool_footer(app: &mut App, ui: &mut egui::Ui) {
     // Snap to Objects (Animate's magnet, ADR 0042): on, dragged points and selections snap
     // to points, lines and fill edges.
     let (rect, resp) = ui.allocate_exact_size(vec2(TOOL_BUTTON, TOOL_BUTTON), Sense::click());
@@ -187,7 +150,6 @@ Dragged points and selections snap to points, lines and fill edges within 10 pix
     if resp.clicked() {
         app.run("draw.snap_to_objects", json!({}));
     }
-    ui.add_space(if flow == ToolFlow::Grid { 6.0 } else { 10.0 });
     tool_swatches(app, ui);
 }
 
@@ -201,12 +163,30 @@ fn tool_swatches(app: &mut App, ui: &mut egui::Ui) {
     // The fill first, so the stroke's frame (on top) takes the clicks where they overlap.
     let fill_resp = ui.interact(back, ui.scope_id().with("tool_fill"), Sense::click());
     let stroke_resp = ui.interact(front, ui.scope_id().with("tool_stroke"), Sense::click());
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(Id::unique("test_toolbar_swatches"), (back, front)));
     let st = &app.s.style;
     let hot = |r: &egui::Response| if r.hovered() { T.selection } else { T.border };
-    ui.painter().rect_filled(back, T.rc(), if st.use_fill { to_color32(st.fill) } else { T.field });
+    let paint_slash = |rect: Rect| {
+        let side = rect.width().min(rect.height());
+        let inset = rect.shrink(side * 0.15);
+        ui.painter().line_segment([inset.right_top(), inset.left_bottom()], Stroke::new(side * 0.1, Color32::RED));
+    };
+    if st.use_fill {
+        ui.painter().rect_filled(back, T.rc(), to_color32(st.fill));
+    } else {
+        ui.painter().rect_filled(back, T.rc(), Color32::WHITE);
+        paint_slash(back);
+    }
     ui.painter().rect_stroke(back, T.rc(), Stroke::new(1.0, hot(&fill_resp)), StrokeKind::Inside);
+    let ring = front.shrink(1.0);
+    let ink = Stroke::new(5.0, if st.use_stroke { to_color32(st.stroke) } else { Color32::WHITE });
     ui.painter().rect_filled(front, T.rc(), T.panel);
-    ui.painter().rect_stroke(front.shrink(1.0), T.rc(), Stroke::new(5.0, if st.use_stroke { to_color32(st.stroke) } else { T.field }), StrokeKind::Inside);
+    ui.painter().rect_stroke(ring, T.rc(), ink, StrokeKind::Inside);
+    if !st.use_stroke {
+        paint_slash(front);
+        ui.painter().rect_filled(ring.shrink(ink.width), (T.rc() - ink.width).max(0.0), T.panel);
+    }
     ui.painter().rect_stroke(front, T.rc(), Stroke::new(1.0, hot(&stroke_resp)), StrokeKind::Inside);
     for (fill, resp) in [(true, fill_resp), (false, stroke_resp)] {
         let name = if fill { tr!("Fill colour") } else { tr!("Stroke colour") };
@@ -294,7 +274,10 @@ fn rgba(c: Rgba) -> [u8; 4] {
 // ----- edit bar & status ------------------------------------------------------------------
 
 pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
-    ui.horizontal_centered(|ui| {
+    const ZOOM_WIDTH: f32 = 56.0;
+    const ZOOM_MENU_LABEL: &str = "   ";
+    let stage_size = format!("{} × {} px", app.s.doc.stage.width, app.s.doc.stage.height); // i18n-exempt: stage size, numbers and a unit
+    let breadcrumbs = |app: &mut App, ui: &mut egui::Ui| {
         // The scene being edited; the menu switches scenes and manages them.
         let name = app.s.doc.scenes.get(app.s.scene).map_or_else(|| tr!("Scene").to_string(), |s| s.name.clone());
         ui.horizontal(|ui| {
@@ -315,6 +298,9 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
                     );
                 });
 
+                if label_response.gained_focus() {
+                    label_response.scroll_to_me(None);
+                }
                 if label_response.clicked() {
                     app.playing = false;
                     app.frame_sel = None;
@@ -377,6 +363,9 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
                 );
             });
 
+            if scene_response.gained_focus() {
+                scene_response.scroll_to_me(None);
+            }
             scene_response.set_name(tr!("Scene"));
         });
         // The symbols open for editing (ADR 0045), as in Animate's edit bar: a click on one
@@ -398,8 +387,16 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
             ui.label(text(Type::Caption, "›"));
             if i + 1 == open.len() {
                 ui.label(text(Type::Body, name.clone()).strong());
-            } else if ui.link(text(Type::Body, name.clone())).on_hover_text(tr!("Back to this symbol")).clicked() {
-                back = Some(i + 1);
+            } else {
+                let link = ui.link(text(Type::Body, name.clone())).on_hover_text(tr!("Back to this symbol"));
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test_crumb_link"), link.id));
+                if link.gained_focus() {
+                    link.scroll_to_me(None);
+                }
+                if link.clicked() {
+                    back = Some(i + 1);
+                }
             }
         }
         if let Some(keep) = back {
@@ -408,14 +405,18 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.label(text(Type::Caption, "›"));
         let layer = app.s.active_layer().map_or("—".to_string(), |l| l.name.clone());
-        ui.label(text(Type::Body, layer).color(T.text_dim));
+        let _last = ui.label(text(Type::Body, layer).color(T.text_dim));
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("test_last_crumb"), (_last.rect, ui.clip_rect())));
+    };
+    let view_controls = |app: &mut App, ui: &mut egui::Ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let ppp = ui.ctx().pixels_per_point();
             let z = app.view.zoom * ppp;
             let canvas = app.stage_cache.canvas;
             // The presets arrow alone opens the menu, as in Animate: clicking the text never does.
             // The arrow is an icon drawn over a blank button (the fonts may lack an arrow glyph).
-            let arrow = ui.menu_button("   ", |ui| {
+            let arrow = ui.menu_button(ZOOM_MENU_LABEL, |ui| {
                 if ui.selectable_label(false, tr!("Fit in window")).clicked() {
                     ui.close();
                     app.view.fit = true;
@@ -428,18 +429,26 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             crate::icons::paint(ui.painter(), Rect::from_center_size(arrow.response.rect.center(), vec2(12.0, 12.0)), Icon::ChevronDown, if arrow.response.hovered() { T.icon_hot } else { T.icon });
+            if arrow.response.gained_focus() {
+                arrow.response.scroll_to_me(None);
+            }
             arrow.response.set_name(tr!("Zoom presets"));
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("zoom_arrow"), arrow.response.rect));
             // Enter submits the displayed percentage; other focus loss applies only edits.
             let was_editing = app.zoom_text.is_some();
             let mut draft = app.zoom_text.take().unwrap_or_else(|| ZoomDraft { text: format!("{:>4.0}%", z * 100.0), edited: false });
             let field = with_type(ui, Type::Data, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut draft.text).desired_width(56.0).char_limit(7)).named(tr!("Zoom"))
+                ui.add(egui::TextEdit::singleline(&mut draft.text).desired_width(ZOOM_WIDTH).char_limit(7)).named(tr!("Zoom"))
             });
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("zoom_field"), field.rect));
+            if field.gained_focus() {
+                field.scroll_to_me(None);
+            }
             if !was_editing && field.gained_focus() && !field.changed() {
-                // Type digits over digits, not over the percent sign.
+                // Type digits over digits, not over the percent sign, with the old number
+                // selected so typing replaces it instead of adding to it (#1094).
                 draft.text = format!("{:.0}", z * 100.0);
+                crate::theme::focus_selected(ui, &field, &draft.text);
             }
             draft.edited |= field.changed();
             let enter = (field.has_focus() || (was_editing && field.lost_focus())) && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -460,14 +469,39 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
             }
             // Beside the zoom, as in Animate (#251): a toggle, on = the pasteboard is hidden.
             let clip = app.view.clip_to_stage;
-            if crate::timeline::icon_button(ui, tr!("Clip content outside the stage"), Some(clip), Icon::ClipStage).clicked() {
+            let clip_button = crate::timeline::icon_button(ui, tr!("Clip content outside the stage"), Some(clip), Icon::ClipStage);
+            if clip_button.gained_focus() {
+                clip_button.scroll_to_me(None);
+            }
+            if clip_button.clicked() {
                 app.view.clip_to_stage = !clip;
             }
-            if ui.selectable_label(app.onion.ghosts, tr!("Onion skin")).clicked() {
-                crate::onion::toggle_ghosts(app);
-            }
-            let st = app.s.doc.stage;
-            ui.label(text(Type::Data, format!("{} × {} px", st.width, st.height)).color(T.text_faint)); // i18n-exempt: stage size, numbers and a unit
+            ui.label(text(Type::Data, &stage_size).color(T.text_faint));
+        });
+    };
+    let label_width = |label: &str, font| ui.painter().layout_no_wrap(label.to_owned(), font, T.text).rect.width();
+    let spacing = ui.spacing();
+    let button_width = |label| {
+        (label_width(label, crate::theme::font(Type::Body)) + 2.0 * spacing.button_padding.x).max(spacing.interact_size.x)
+    };
+    let view_width = label_width(&stage_size, crate::theme::font(Type::Data))
+        + button_width(ZOOM_MENU_LABEL)
+        + ZOOM_WIDTH + crate::theme::TARGET + 4.0 // Clip button, sized by timeline::icon_button.
+        + 3.0 * spacing.item_spacing.x;
+    // Reserve the controls first. Even on a very narrow Stage, leave room to
+    // scroll each group independently without moving the other one off screen.
+    let available = (ui.available_width() - spacing.item_spacing.x).max(0.0);
+    let crumb_width = (available - view_width).max((2.0 * crate::theme::TARGET).min(available * 0.5));
+    crate::theme::toolbar_scroll_bars(ui);
+    ui.horizontal_centered(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        let strip = || egui::ScrollArea::horizontal().min_scrolled_width(0.0).auto_shrink([false, false]);
+        strip().id_salt("stage_edit_overflow").max_width(crumb_width).show(ui, |ui| {
+            breadcrumbs(app, ui);
+        });
+        strip().id_salt("stage_view_overflow").show(ui, |ui| {
+            ui.set_min_width(view_width);
+            view_controls(app, ui);
         });
     });
 }
@@ -504,7 +538,7 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                     ui.add_space(12.0);
                 }
             }
-            if let Some(a) = crate::autosave::status(app, now) {
+            if let Some(a) = crate::autosave::status(app) {
                 ui.label(small(a)).on_hover_text(tr!("A recovery copy of your unsaved work. If AniCraft closes unexpectedly, the next start offers it back."));
                 ui.add_space(12.0);
             }
@@ -830,7 +864,7 @@ pub(crate) fn history(app: &mut App, ui: &mut egui::Ui) {
         crate::macros_ui::open_save(app);
     }
     if let Some(t) = target
-        && let Err(e) = app.s.travel_to(t)
+        && let Err(e) = app.travel_history(t)
     {
         // The engine's English, translated when a catalog has that exact message.
         app.status_err(crate::i18n::t_dyn(&e.to_string()).into_owned());
@@ -840,6 +874,34 @@ pub(crate) fn history(app: &mut App, ui: &mut egui::Ui) {
 pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
     // The selection on every layer (ADR 0044).
     let sel: Vec<_> = app.s.selected_elements().into_iter().map(|(_, e)| e).collect();
+
+    // Share the same mixed-value comparisons across the header and the remaining rows.
+    let mixed_values = crate::mixed::of(&app.s.doc, &sel);
+    let instances = !sel.is_empty() && sel.iter().all(|e| matches!(e.kind, ElementKind::Symbol { .. }));
+    // Any artwork beside an instance counts, mergeable or a drawing object: the instance rows
+    // must not vanish because the shape beside them does not merge.
+    let mixed_art = sel.iter().any(|e| matches!(e.kind, ElementKind::Symbol { .. }))
+        && sel.iter().any(|e| !matches!(e.kind, ElementKind::Symbol { .. }));
+    let layers = app.s.selected_layers();
+    let posed = !layers.is_empty() && layers.iter().all(|id| app.s.timeline().layer(*id).is_some_and(|l| l.kind == anicraft_engine::doc::LayerKind::Armature));
+    let header_actions = (instances || mixed_art) && !posed;
+    if header_actions {
+        // The instances' own rows (Type, name, Swap) stay in a mixed selection: they touch only
+        // the instances, so the artwork beside them is left as it is.
+        let first_instance = sel.iter().find(|e| matches!(e.kind, ElementKind::Symbol { .. }));
+        let instance_count = sel.iter().filter(|e| matches!(e.kind, ElementKind::Symbol { .. })).count();
+        ui.push_id("prop_instance_header", |ui| {
+            if mixed_art {
+                ui.label(text(Type::Heading, tr!("Mixed")));
+            }
+            if let Some(first) = first_instance {
+                instance_header(app, ui, first, instance_count > 1, &mixed_values);
+            }
+            ui.separator();
+            selection_actions(app, ui, &sel);
+            ui.separator();
+        });
+    }
 
     // ---- while typing on the stage: the selected characters' style (ADR 0085) ----
     app.text_props_rect = None;
@@ -853,22 +915,9 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
         let title = tr!("{tool} tool", tool = crate::i18n::t(app.tool.label()));
         section(ui, "prop_tool", Section::Rule, &title, None, |ui| tool_props(app, ui));
     }
-    // ---- Snap to Objects for the tools that drag points and selections (ADR 0042) ----
-    if matches!(app.tool, Tool::Select | Tool::Subselect | Tool::Transform) {
+    if app.tool == Tool::Transform {
         let title = tr!("{tool} tool", tool = crate::i18n::t(app.tool.label()));
-        section(ui, "prop_tool", Section::Rule, &title, None, |ui| {
-            let mut on = app.s.style.snap_objects;
-            row_prose(ui, tr!("Snapping"), |ui| {
-                crate::theme::checkbox(ui, &mut on, tr!("Snap to objects")).on_hover_text(tr!("Dragged points and selections snap to points, lines and fill edges within 10 pixels (the magnet under the tools)"));
-            });
-            if on != app.s.style.snap_objects {
-                app.run("draw.snap_to_objects", json!({"on": on}));
-            }
-            // What several selected objects turn and scale about (ADR 0109, #296).
-            if app.tool == Tool::Transform {
-                transform_origin_row(app, ui);
-            }
-        });
+        section(ui, "prop_tool", Section::Rule, &title, None, |ui| transform_origin_row(app, ui));
     }
     // ---- the camera, with the Camera tool or its layer active (ADR 0027) ----
     let camera_layer = app.s.timeline().camera_layer().map(|l| l.id);
@@ -907,7 +956,9 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
         {
             section(ui, "prop_primitive", Section::Rule, crate::i18n::t(crate::primitives::title(&p)), None, |ui| crate::primitives::selected_rows(app, ui, one.id, p));
         }
-        section(ui, "prop_selection", Section::Rule, &title, None, |ui| selection_props(app, ui, e, &sel));
+        // The same section id either way, so its open state survives a change of selection. With
+        // header actions the instance header stays outside it, and its rows fold like any other.
+        section(ui, "prop_selection", Section::Rule, &title, None, |ui| selection_props(app, ui, e, &sel, header_actions, &mixed_values));
     } else if let Some((id, name)) = app.s.editing_symbol().and_then(|id| app.s.doc.symbol(id).map(|x| (id, x.name.clone()))) {
         // Inside a symbol, nothing selected: the symbol's own settings (ADR 0055).
         section(ui, "prop_symbol", Section::Rule, &tr!("Symbol: {name}", name = name), None, |ui| scale_grid_props(app, ui, id, "open"));
@@ -1271,11 +1322,27 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
     }
 }
 
-/// The selection's properties: `e` is the first selected element, `all` the whole selection.
-fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::Element, all: &[std::sync::Arc<anicraft_engine::doc::Element>]) {
+fn selection_actions(app: &mut App, ui: &mut egui::Ui, all: &[std::sync::Arc<anicraft_engine::doc::Element>]) {
+    ui.horizontal_wrapped(|ui| {
+        if all.iter().any(|el| matches!(&el.kind, ElementKind::Shape(sh) if sh.merge))
+            && ui.button(tr!("Create Object")).on_hover_text(tr!("Turn the selected raw shapes into a drawing object")).clicked()
+        {
+            app.invoke("modify.create_object");
+        }
+        if ui.button(tr!("Convert to Symbol")).clicked() {
+            app.invoke("modify.convert_to_symbol");
+        }
+        // Break Apart stays wherever the selection supports it, mixed selections included:
+        // instances, groups, text and drawing objects all break apart in place.
+        let breakable = all.iter().any(|el| !matches!(&el.kind, ElementKind::Shape(sh) if sh.merge));
+        if breakable && ui.button(tr!("Break Apart")).clicked() {
+            app.invoke("modify.break_apart");
+        }
+    });
+}
+
+fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::Element, all: &[std::sync::Arc<anicraft_engine::doc::Element>], header_actions: bool, m: &crate::mixed::Mixed) {
     let many = all.len() > 1;
-    // Which rows differ across the selection (ADR 0053): they say "mixed", and a change sets all.
-    let m = crate::mixed::of(&app.s.doc, all);
     // Members of an armature (ADR 0084): their bones place them, so only the look is edited
     // here, in place on every pose.
     let tl = app.s.timeline();
@@ -1301,7 +1368,10 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
     if let ElementKind::Symbol { symbol, events, .. } = &e.kind
         && app.s.doc.symbol(*symbol).is_some_and(|x| x.kind != SymbolKind::Graphic)
     {
-        instance_rows(app, ui, e, events);
+        if !header_actions {
+            instance_name_row(app, ui, e);
+        }
+        instance_events(app, ui, events);
     }
     {
         let d = e.transform.decompose();
@@ -1431,54 +1501,10 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             use anicraft_engine::doc::LoopMode;
             let (kind, frames) = sym;
             ui.add_space(4.0);
-            // How the instance plays: the symbol's type, and a graphic's looping.
-            row_prose(ui, tr!("Type"), |ui| {
-                egui::ComboBox::from_id_salt("prop_symkind").width(crate::theme::fit(ui, 150.0)).selected_text(symbol_kind_label(kind)).show_ui(ui, |ui| {
-                    for (k, id, tip) in [
-                        (SymbolKind::MovieClip, "movie_clip", tr!("Plays its own timeline on a loop, from when it appears")),
-                        (SymbolKind::Button, "button", tr!("Shows its Up frame")),
-                        (SymbolKind::Graphic, "graphic", tr!("Keeps step with the timeline it is on (looping options below)")),
-                    ] {
-                        if ui.selectable_label(kind == k, symbol_kind_label(k)).on_hover_text(tip).clicked() && (kind != k || m.kind) {
-                            // Every selected instance's symbol (ADR 0053), or just this one's.
-                            app.run("symbol.set_kind", if many { json!({"kind": id}) } else { json!({"symbol": symbol.0, "kind": id}) });
-                        }
-                    }
-                })
-                .response
-                .set_name(tr!("Symbol type"));
-                mixed(ui, m.kind);
-            });
-            // Swap Symbol (ADR 0050): another symbol in this instance's place, keeping its
-            // transform, colour effect, filters and name.
-            let current = *symbol;
-            let mut choices: Vec<(anicraft_engine::doc::SymbolId, String)> = app.s.doc.library.iter().map(|x| (x.id, app.s.doc.entry_path(anicraft_engine::doc::LibraryEntry::Item(LibraryItem::Symbol(x.id))))).collect();
-            choices.sort_by_key(|(_, p)| p.to_lowercase());
-            let name = app.s.doc.symbol(current).map(|x| x.name.clone()).unwrap_or_default();
-            row_prose(ui, tr!("Symbol"), |ui| {
-                ui.label(text(Type::Body, name));
-                ui.menu_button(tr!("Swap…"), |ui| {
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        for (id, path) in &choices {
-                            if ui.selectable_label(*id == current, path.as_str()).clicked() {
-                                ui.close();
-                                if *id != current || m.symbol {
-                                    app.run("element.swap_symbol", json!({"symbol": id.0}));
-                                }
-                            }
-                        }
-                    });
-                })
-                .response
-                .on_hover_text(tr!("Show another symbol here, keeping position, colour effect, filters and name"))
-                .set_name(tr!("Swap Symbol"));
-                mixed(ui, m.symbol);
-            });
-            // 9-slice scaling is the symbol's (ADR 0055): on here, it is on for every instance.
-            let sym_id = *symbol;
-            row_prose(ui, tr!("Scaling"), |ui| {
-                ui.vertical(|ui| scale_grid_props(app, ui, sym_id, "instance"));
-            });
+            if !header_actions {
+                symbol_type_row(app, ui, *symbol, kind, many, m.kind);
+                swap_row(app, ui, *symbol, m.symbol);
+            }
             // The class scripts know the symbol by (kept, not run; ADR 0013), in documents
             // that use scripts.
             let linkage = app.s.doc.symbol(*symbol).and_then(|s| s.linkage.clone());
@@ -1653,18 +1679,9 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             }
         }
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if all.iter().any(|el| matches!(&el.kind, ElementKind::Shape(sh) if sh.merge))
-                && ui.button(tr!("Create Object")).on_hover_text(tr!("Turn the selected raw shapes into a drawing object")).clicked()
-            {
-                app.invoke("modify.create_object");
-            }
-            for (label, id) in [(tr!("Convert to Symbol"), "modify.convert_to_symbol"), (tr!("Break Apart"), "modify.break_apart"), (tr!("Duplicate"), "edit.duplicate"), (tr!("Delete"), "edit.delete")] {
-                if ui.button(label).clicked() {
-                    app.invoke(id);
-                }
-            }
-        });
+        if !header_actions {
+            selection_actions(app, ui, all);
+        }
     }
 }
 
@@ -1756,8 +1773,9 @@ fn text_path_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::El
     row_prose(ui, tr!("Shape"), |ui| {
         let on_tool = app.tool == crate::app::Tool::Subselect;
         let key = app.keymap.primary("tool.subselection").map(crate::platform::shortcut_label).unwrap_or_default();
-        if ui.selectable_label(on_tool, tr!("Edit Path")).on_hover_text(tr!("Reshape the path with the Subselection tool ({key}): drag its points and handles, double-click it to add a point; the text follows", key = key)).clicked() && !on_tool {
-            app.tool = crate::app::Tool::Subselect;
+        if ui.selectable_label(on_tool, tr!("Edit Path")).on_hover_text(tr!("Reshape the path with the Subselection tool ({key}): drag its points and handles, double-click it to add a point; the text follows", key = key)).clicked()
+            && !on_tool && app.choose_tool(crate::app::Tool::Subselect)
+        {
             app.status_ok(tr!("Drag the path's points to reshape it; the text follows."));
         }
     });
@@ -1899,16 +1917,73 @@ fn text_field_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
     ui.add_space(4.0);
 }
 
-/// A movie clip or button instance's name (what actions address it by) and its events, as at
-/// the top of Animate's Properties.
-fn instance_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::Element, events: &[anicraft_engine::doc::EventHandler]) {
+fn instance_header(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::Element, many: bool, m: &crate::mixed::Mixed) {
+    let ElementKind::Symbol { symbol, .. } = e.kind else { return };
+    let Some(definition) = app.s.doc.symbol(symbol) else { return };
+    let kind = definition.kind;
+    let name = if many { "---".to_owned() } else { definition.name.clone() };
+    symbol_type_row(app, ui, symbol, kind, many, m.kind);
+    if !many && kind != SymbolKind::Graphic {
+        instance_name_row(app, ui, e);
+    }
+    ui.label(text(Type::Body, tr!("Instance of: {name}", name = name)));
+    ui.push_id("prop_swap", |ui| swap_row(app, ui, symbol, m.symbol));
+}
+
+fn instance_name_row(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::Element) {
     let mut name = e.name.clone();
-    row_prose(ui, tr!("Instance"), |ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(crate::theme::fit(ui, 150.0)).hint_text(tr!("instance name"))).named(tr!("Instance name"));
+    row_prose(ui, tr!("Instance name"), |ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut name).id_salt(("prop_instance_name", e.id.0)).desired_width(crate::theme::fit(ui, 150.0)).hint_text(tr!("instance name"))).named(tr!("Instance name"));
         if r.on_hover_text(tr!("The name actions use to address it (letters, digits and _)")).changed() {
             live(app, tr_noop!("Instance name"), "instance.set_name", json!({"element": e.id.0, "name": name}));
         }
     });
+}
+
+fn symbol_type_row(app: &mut App, ui: &mut egui::Ui, symbol: anicraft_engine::doc::SymbolId, kind: SymbolKind, many: bool, mixed_kind: bool) {
+    row_prose(ui, tr!("Type"), |ui| {
+        egui::ComboBox::from_id_salt("prop_symkind").width(crate::theme::fit(ui, 150.0)).selected_text(symbol_kind_label(kind)).show_ui(ui, |ui| {
+            for (k, id, tip) in [
+                (SymbolKind::MovieClip, "movie_clip", tr!("Plays its own timeline on a loop, from when it appears")),
+                (SymbolKind::Button, "button", tr!("Shows its Up frame")),
+                (SymbolKind::Graphic, "graphic", tr!("Keeps step with the timeline it is on (looping options below)")),
+            ] {
+                if ui.selectable_label(kind == k, symbol_kind_label(k)).on_hover_text(tip).clicked() && (kind != k || mixed_kind) {
+                    // Every selected instance's symbol (ADR 0053), or just this one's.
+                    app.run("symbol.set_kind", if many { json!({"kind": id}) } else { json!({"symbol": symbol.0, "kind": id}) });
+                }
+            }
+        })
+        .response
+        .set_name(tr!("Symbol type"));
+        mixed(ui, mixed_kind);
+    });
+}
+
+fn swap_row(app: &mut App, ui: &mut egui::Ui, current: anicraft_engine::doc::SymbolId, mixed_symbol: bool) {
+    let mut choices: Vec<(anicraft_engine::doc::SymbolId, String)> = app.s.doc.library.iter().map(|x| (x.id, app.s.doc.entry_path(anicraft_engine::doc::LibraryEntry::Item(LibraryItem::Symbol(x.id))))).collect();
+    choices.sort_by_key(|(_, p)| p.to_lowercase());
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), ui.spacing().interact_size.y), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.menu_button(tr!("Swap…"), |ui| {
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for (id, path) in &choices {
+                    if ui.selectable_label(*id == current, path.as_str()).clicked() {
+                        ui.close();
+                        if *id != current || mixed_symbol {
+                            app.run("element.swap_symbol", json!({"symbol": id.0}));
+                        }
+                    }
+                }
+            });
+        })
+        .response
+        .on_hover_text(tr!("Show another symbol here, keeping position, colour effect, filters and name"))
+        .set_name(tr!("Swap Symbol"));
+        mixed(ui, mixed_symbol);
+    });
+}
+
+fn instance_events(app: &mut App, ui: &mut egui::Ui, events: &[anicraft_engine::doc::EventHandler]) {
     let key = app.keymap.primary("view.actions").map(crate::platform::shortcut_label).unwrap_or_default();
     row_prose(ui, tr!("Events"), |ui| {
         let what = if events.is_empty() { tr!("None").to_string() } else { events.iter().map(|h| crate::i18n::t(h.event.label())).collect::<Vec<_>>().join(", ") };
@@ -1938,11 +2013,7 @@ pub fn sync_filter_presets(app: &mut App) {
     }
     app.prefs.filter_presets = app.s.filter_presets.clone();
     app.prefs.filter_presets_hidden = app.s.filter_presets.hidden().to_vec();
-    if app.shot.is_none()
-        && let Err(e) = app.prefs.save()
-    {
-        app.status_err(tr!("Could not save preferences: {e}", e = e));
-    }
+    app.save_prefs();
 }
 
 /// What the filter list was asked to do this frame (done after drawing it), each one command.
@@ -3006,7 +3077,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     ui.horizontal_wrapped(|ui| {
         if skin.is_some() {
             if ui.button(tr!("Bind Tool")).named(tr!("Bind tool")).on_hover_text(tr!("Choose which points of the shape follow this bone")).clicked() {
-                app.tool = crate::app::Tool::Bind;
+                app.choose_tool(crate::app::Tool::Bind);
             }
             if ui.button(tr!("Rebind All")).named(tr!("Rebind all points")).on_hover_text(tr!("Binds every point of the shape to its nearest bones again, dropping changes made with the Bind tool")).clicked() {
                 app.run("bone.bind", json!({"bone": id.0, "mode": "auto"}));
@@ -3455,6 +3526,68 @@ pub(crate) fn stroke_only(tool: Tool) -> bool {
     matches!(tool, Tool::InkBottle | Tool::PaintBrush | Tool::Pencil | Tool::Line)
 }
 
+/// The fill swatch of a tool's options, and the one edit path every Fill row shares (ADR 0074):
+/// a solid colour or None is written into `st` here; a type, stops or bitmap comes back for
+/// `colour_panel::apply_set`, which the caller runs once `st` is in the app's style. `fills`: the
+/// tool always fills (the Paint Bucket and the Brush), so the swatch shows its paint whatever
+/// `use_fill` says and None is not theirs to choose.
+pub(crate) fn fill_swatch(ui: &mut egui::Ui, st: &mut anicraft_engine::ToolStyle, bitmaps: &[(u64, String)], fills: bool) -> Option<crate::colour_panel::FillEdit> {
+    // What new shapes, the Paint Bucket and the Brush pour, in the one colour picker with the
+    // fill's type.
+    let paint = st.fill_paint();
+    let shown = (st.use_fill || fills).then_some(&paint);
+    let (r, edit) = crate::colour_panel::swatch(ui, shown, bitmaps);
+    let r = r.named(tr!("Fill colour")).on_hover_text(tr!("Fill: click for its colour and how clear it is, or a gradient or bitmap fill"));
+    // The colour well has no text of its own: its value says what it holds, No fill included.
+    let value = fill_value(shown);
+    ui.ctx().accesskit_node_builder(r.id, |node| node.set_value(value.as_str()));
+    a11y::focus_ring(ui, &r);
+    let set = settle_fill_edit(st, edit, fills);
+    if let Some(what) = fill_kind_label(st.fill_paint.as_ref()) {
+        ui.label(text(Type::Caption, what))
+            .on_hover_text(tr!("Set in the colour picker or picked with the Eyedropper. Choose Solid in the picker to fill with a colour again."));
+    }
+    set
+}
+
+/// What the fill swatch holds, for assistive technology: No fill, or the kind of paint it shows.
+fn fill_value(paint: Option<&Paint>) -> String {
+    match paint {
+        None => tr!("No fill").to_string(),
+        Some(Paint::Solid(c)) => tr!("Solid colour {hex}", hex = c.to_hex_alpha()),
+        Some(Paint::Linear { .. }) => tr!("Linear gradient").to_string(),
+        Some(Paint::Radial { .. }) => tr!("Radial gradient").to_string(),
+        Some(Paint::Bitmap { .. }) => tr!("Bitmap fill").to_string(),
+    }
+}
+
+/// Applies a Fill row's edit to `st`: a solid colour or None is written here, and a type, stops
+/// or bitmap is returned for `colour_panel::apply_set`. None (true) keeps the paint, so the Fill
+/// checkbox restores it. A solid picked from None (false) replaces a kept gradient or bitmap with
+/// the colour the swatch held; it does not bring the gradient back.
+fn settle_fill_edit(
+    st: &mut anicraft_engine::ToolStyle,
+    edit: Option<crate::colour_panel::FillEdit>,
+    fills: bool,
+) -> Option<crate::colour_panel::FillEdit> {
+    match edit {
+        Some(crate::colour_panel::FillEdit::Solid(p)) => {
+            st.set_fill_color(Rgba::new(f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0, f32::from(p[3]) / 255.0));
+            st.use_fill = true;
+            None
+        }
+        Some(crate::colour_panel::FillEdit::None(n)) => {
+            if !n {
+                let held = st.fill;
+                st.set_fill_color(held);
+            }
+            st.use_fill = !n || fills;
+            None
+        }
+        other => other,
+    }
+}
+
 fn tool_props(app: &mut App, ui: &mut egui::Ui) {
     if app.tool == Tool::Eraser {
         eraser_props(app, ui);
@@ -3482,22 +3615,7 @@ fn tool_props(app: &mut App, ui: &mut egui::Ui) {
         let bitmaps = crate::colour_panel::bitmaps(app);
         let mut set = None;
         row(ui, tr!("Fill"), |ui| {
-            // The fill swatch: what new shapes, the Paint Bucket and the Brush pour, in the one
-            // colour picker with the fill's type (ADR 0074).
-            let paint = st.fill_paint();
-            let (r, edit) = crate::colour_panel::swatch(ui, (st.use_fill || fills).then_some(&paint), &bitmaps);
-            r.named(tr!("Fill colour")).on_hover_text(tr!("Fill: click for its colour and how clear it is, or a gradient or bitmap fill"));
-            match edit {
-                Some(crate::colour_panel::FillEdit::Solid(p)) => {
-                    st.set_fill_color(Rgba::new(f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0, f32::from(p[3]) / 255.0));
-                    st.use_fill = true;
-                }
-                Some(crate::colour_panel::FillEdit::None(n)) => st.use_fill = !n || fills,
-                other => set = other,
-            }
-            if let Some(what) = fill_kind_label(st.fill_paint.as_ref()) {
-                ui.label(text(Type::Caption, what)).on_hover_text(tr!("Set in the colour picker or picked with the Eyedropper. Choose Solid in the picker to fill with a colour again."));
-            }
+            set = fill_swatch(ui, &mut st, &bitmaps, fills);
             if !fills {
                 crate::theme::checkbox(ui, &mut st.use_fill, "").named(tr!("Fill")).on_hover_text(tr!("Fill on/off"));
             }
@@ -3896,6 +4014,198 @@ pub(crate) fn library(app: &mut App, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_properties_order_and_selection_actions() {
+        fn labels(app: &mut App) -> Vec<String> {
+            nodes(app, 2400.0).into_iter().map(|(name, _, _)| name).collect()
+        }
+        // Each named control, its top edge and its role, on a panel `height` points high.
+        fn nodes(app: &mut App, height: f32) -> Vec<(String, f64, egui::accesskit::Role)> {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(230.0, height))),
+                ..Default::default()
+            };
+            let mut right = 0.0;
+            let mut out = ctx.run_ui(raw, |ui| {
+                right = ui.available_rect_before_wrap().right();
+                properties(app, ui);
+            });
+            out.textures_delta.clear();
+            // AccessKit updates are keyed by widget ID. Compare visual reading order.
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            if let Some((_, swap)) = nodes.iter().find(|(_, node)| node.label() == Some("Swap Symbol")) {
+                assert!((swap.bounds().unwrap().x1 - f64::from(right)).abs() <= 1.0);
+                assert!(swap.supports_action(egui::accesskit::Action::Focus));
+            }
+            let mut controls: Vec<_> = nodes.into_iter()
+                .filter_map(|(_, node)| Some((node.bounds()?, node.label().or(node.value())?.to_owned(), node.role())))
+                .collect();
+            controls.sort_by(|(a, _, _), (b, _, _)| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)));
+            controls.into_iter().map(|(rect, name, role)| (name, rect.y0, role)).collect()
+        }
+        for raw_first in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = App::with_context(&ctx, Session::default(), Some("unused.png".into()));
+            let raw = |app: &mut App| {
+                app.run("draw.rect", json!({"x":300,"y":0,"w":20,"h":20,"object":false})).unwrap();
+                app.s.selected_elements()[0].1.id
+            };
+            let first = raw_first.then(|| raw(&mut app));
+            app.run("draw.rect", json!({"x":0,"y":0,"w":20,"h":20,"object":true})).unwrap();
+            app.run("modify.convert_to_symbol", json!({"name":"Sprite"})).unwrap();
+            let instance = app.s.selected_elements()[0].1.id;
+            for kind in ["graphic", "movie_clip", "button"] {
+                app.run("symbol.set_kind", json!({"kind":kind})).unwrap();
+                let names = labels(&mut app);
+                for hidden in ["Enable guides for 9-slice scaling", "Duplicate", "Delete", "Snap to objects", "Create Object"] {
+                    assert!(!names.iter().any(|s| s == hidden), "{names:?}");
+                }
+                let index = |name| names.iter().position(|s| s == name).unwrap_or_else(|| panic!("{name} missing: {names:?}"));
+                let mut order = vec![index("Symbol type")];
+                if kind == "graphic" {
+                    assert!(!names.iter().any(|s| s == "Instance name"));
+                } else {
+                    order.push(index("Instance name"));
+                }
+                order.extend(["Instance of: Sprite", "Swap Symbol", "Convert to Symbol", "Break Apart"].map(index));
+                assert!(order.windows(2).all(|w| w[0] < w[1]), "{names:?}");
+            }
+            app.run("edit.duplicate", json!({})).unwrap();
+            let other = app.s.selected_elements()[0].1.id;
+            app.s.select_only([instance, other]);
+            let names = labels(&mut app);
+            assert!(names.iter().any(|s| s == "Instance of: ---"));
+            assert!(!names.iter().any(|s| s == "Instance name"));
+            let artwork = first.unwrap_or_else(|| raw(&mut app));
+            app.s.select_only([artwork, instance]);
+            let names = labels(&mut app);
+            for shown in ["Mixed", "Symbol type", "Instance of: Sprite", "Swap Symbol", "Create Object", "Convert to Symbol", "Break Apart"] {
+                assert!(names.iter().any(|s| s == shown), "{names:?}");
+            }
+            let index = |name| names.iter().position(|s| s == name).unwrap_or_else(|| panic!("{name} missing: {names:?}"));
+            assert!(index("Mixed") < index("Symbol type") && index("Symbol type") < index("Instance of: Sprite"), "{names:?}");
+            assert!(index("Instance of: Sprite") < index("Swap Symbol") && index("Swap Symbol") < index("Create Object"), "{names:?}");
+            for hidden in ["Duplicate", "Delete", "Snap to objects"] {
+                assert!(!names.iter().any(|s| s == hidden), "{names:?}");
+            }
+            // One instance beside artwork: its kind and symbol are the only ones compared, so no
+            // "mixed" marker shows beside Type, Swap or the other rows.
+            assert!(!names.iter().any(|s| s == "mixed"), "{names:?}");
+            // On a short panel (230 pt high) the header stays at the top, in reach, and the rows
+            // sit in their own section below it, which folds.
+            let short = nodes(&mut app, 230.0);
+            let top = |name: &str| short.iter().find(|(s, _, _)| s == name).unwrap_or_else(|| panic!("{name} missing at 230 pt: {short:?}")).1;
+            for shown in ["Symbol type", "Instance of: Sprite", "Swap Symbol", "Break Apart"] {
+                assert!(top(shown) < 230.0, "{shown} starts below the panel: {short:?}");
+            }
+            let section = short
+                .iter()
+                .find(|(_, _, role)| *role == egui::accesskit::Role::DisclosureTriangle)
+                .unwrap_or_else(|| panic!("no section header at 230 pt: {short:?}"));
+            assert!(section.1 > top("Break Apart"), "the rows must sit below the header: {short:?}");
+            // Activating that header folds its rows away while the headers stay in place, and a
+            // second activation brings them back. One context across frames keeps the open state.
+            {
+                use egui::Event;
+                use egui::accesskit::{Action, ActionRequest, Node, Role, TreeId};
+                let folding = egui::Context::default();
+                folding.enable_accesskit();
+                let mut last = Vec::new();
+                let mut frame = |app: &mut App, events: Vec<Event>| {
+                    let raw =
+                        egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(230.0, 230.0))), events, ..Default::default() };
+                    let mut out = folding.run_ui(raw, |ui| properties(app, ui));
+                    out.textures_delta.clear();
+                    if let Some(update) = out.platform_output.accesskit_update {
+                        last = update.nodes;
+                    }
+                    last.clone()
+                };
+                let press = |target: egui::accesskit::NodeId| Event::AccessKitActionRequest(ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: target, data: None });
+                // The section header is the first disclosure triangle below Break Apart: the
+                // instance header above it has none.
+                let headers = |nodes: &[(egui::accesskit::NodeId, Node)], below: f64| {
+                    let mut found: Vec<_> = nodes
+                        .iter()
+                        .filter(|(_, n)| n.role() == Role::DisclosureTriangle)
+                        .filter_map(|(id, n)| Some((*id, n.bounds()?.y0)))
+                        .filter(|(_, y)| *y > below)
+                        .collect();
+                    found.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+                    found.first().copied()
+                };
+                // A plain label keeps its text as the AccessKit value (a Label role), a control as its label.
+                let text_of = |n: &Node| n.label().or(n.value()).map(str::to_owned);
+                let shows = |nodes: &[(egui::accesskit::NodeId, Node)], name: &str| nodes.iter().any(|(_, n)| text_of(n).as_deref() == Some(name));
+                let y_of = |nodes: &[(egui::accesskit::NodeId, Node)], name: &str| {
+                    nodes.iter().find(|(_, n)| text_of(n).as_deref() == Some(name)).and_then(|(_, n)| n.bounds()).map(|b| b.y0)
+                };
+                let texts = |nodes: &[(egui::accesskit::NodeId, Node)]| nodes.iter().filter_map(|(_, n)| text_of(n)).collect::<Vec<_>>();
+                // Instance rows sit above the section header and stay while it folds; the
+                // selection's own rows sit inside the section and fold with it.
+                let outside = ["Instance of: Sprite", "Swap Symbol", "Break Apart"];
+                let inside = ["Position X", "Position Y"];
+                // Settle frames first: the panel's first pass may size its sections late.
+                for _ in 0..2 {
+                    frame(&mut app, Vec::new());
+                }
+                let open = frame(&mut app, Vec::new());
+                let below = y_of(&open, "Break Apart").unwrap_or_else(|| panic!("Break Apart missing at 230 pt; shown: {:?}", texts(&open)));
+                let (header, top_open) =
+                    headers(&open, below).unwrap_or_else(|| panic!("no section header below Break Apart; shown: {:?}", texts(&open)));
+                let missing: Vec<_> = inside.iter().chain(outside.iter()).filter(|r| !shows(&open, r)).collect();
+                assert!(missing.is_empty(), "rows missing while open: {missing:?}; shown: {:?}", texts(&open));
+                let inside_open = inside.iter().all(|r| y_of(&open, r).is_some_and(|y| y > top_open));
+                assert!(inside_open, "Position X and Y must sit below the header: {:?}; shown: {:?}", top_open, texts(&open));
+                frame(&mut app, vec![press(header)]);
+                let closed = frame(&mut app, Vec::new());
+                let (same, top_closed) =
+                    headers(&closed, below).unwrap_or_else(|| panic!("the header stays after folding; shown: {:?}", texts(&closed)));
+                assert!(same == header && top_closed == top_open, "the header stays in place when folded: {top_open} → {top_closed}");
+                let still_inside: Vec<_> = inside.iter().filter(|r| shows(&closed, r)).collect();
+                assert!(still_inside.is_empty(), "folding hides the rows: {still_inside:?}; shown: {:?}", texts(&closed));
+                let gone_outside: Vec<_> = outside.iter().filter(|r| !shows(&closed, r)).collect();
+                assert!(gone_outside.is_empty(), "rows above the header stay while folded: {gone_outside:?}; shown: {:?}", texts(&closed));
+                frame(&mut app, vec![press(header)]);
+                let reopened = frame(&mut app, Vec::new());
+                let back: Vec<_> = inside.iter().filter(|r| !shows(&reopened, r)).collect();
+                assert!(back.is_empty(), "a second press brings the rows back: {back:?}; shown: {:?}", texts(&reopened));
+            }
+            // Several instances beside the artwork: their name is "---", as for instances alone.
+            app.s.select_only([artwork, instance, other]);
+            let names = labels(&mut app);
+            assert!(names.iter().any(|s| s == "Instance of: ---") && names.iter().any(|s| s == "Swap Symbol"), "{names:?}");
+            assert!(!names.iter().any(|s| s == "Instance name" || s == "Instance of: Sprite"), "{names:?}");
+            // A drawing object (non-mergeable) beside the instance, in both selection orders:
+            // the symbol name and Swap stay, Break Apart is offered (the instance supports it),
+            // and no Create Object, since a drawing object has no raw shapes to merge.
+            app.run("draw.rect", json!({"x":600,"y":0,"w":20,"h":20,"object":true})).unwrap();
+            let object = app.s.selected_elements()[0].1.id;
+            for order in [[object, instance], [instance, object]] {
+                app.s.select_only(order);
+                let names = labels(&mut app);
+                for shown in ["Mixed", "Symbol type", "Instance name", "Instance of: Sprite", "Swap Symbol", "Convert to Symbol", "Break Apart"] {
+                    assert!(names.iter().any(|s| s == shown), "{names:?}");
+                }
+                assert!(!names.iter().any(|s| s == "Create Object"), "{names:?}");
+            }
+            // A Graphic instance beside the object: no Instance name row, name and Swap stay.
+            app.s.select_only([instance]);
+            app.run("symbol.set_kind", json!({"kind":"graphic"})).unwrap();
+            app.s.select_only([object, instance]);
+            let names = labels(&mut app);
+            assert!(names.iter().any(|s| s == "Instance of: Sprite") && names.iter().any(|s| s == "Swap Symbol"), "{names:?}");
+            assert!(!names.iter().any(|s| s == "Instance name"), "{names:?}");
+            app.s.select_only([instance]);
+            app.run("symbol.set_kind", json!({"kind":"button"})).unwrap();
+            // Raw artwork alone supports no Break Apart, so it is not offered.
+            app.s.select_only([artwork]);
+            assert!(!labels(&mut app).iter().any(|s| s == "Break Apart"));
+        }
+    }
 
     #[test]
     fn double_clicking_the_hand_tool_fits_the_stage_but_a_single_click_only_selects_it() {
@@ -4570,5 +4880,33 @@ mod tests {
         app.run("paint.set_fill", json!({"type": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]})).expect("gradient fill");
         let nodes = settle(&ctx, &mut app);
         assert!(slider_node(&nodes).is_none(), "no Fill alpha slider for a gradient fill");
+    }
+
+    /// Gradient, then None, then Solid: the Solid is the colour the swatch held, not the gradient
+    /// the Fill checkbox would restore. None alone keeps the gradient for that checkbox.
+    #[test]
+    fn a_solid_picked_after_no_fill_replaces_the_gradient_it_kept() {
+        let mut s = anicraft_engine::Session::default();
+        s.execute("paint.set_fill", &json!({"type": "linear", "selection": false})).unwrap_or_else(|e| panic!("paint.set_fill: {e}"));
+        let mut st = s.style.clone();
+        assert!(matches!(st.fill_paint(), Paint::Linear { .. }));
+
+        assert!(settle_fill_edit(&mut st, Some(crate::colour_panel::FillEdit::None(true)), false).is_none());
+        assert!(!st.use_fill && matches!(st.fill_paint, Some(Paint::Linear { .. })), "None keeps the gradient for the checkbox");
+
+        assert!(settle_fill_edit(&mut st, Some(crate::colour_panel::FillEdit::None(false)), false).is_none());
+        assert!(st.use_fill, "a solid turns the fill on");
+        assert!(matches!(st.fill_paint(), Paint::Solid(_)) && st.fill_paint.is_none(), "a solid replaces the kept gradient");
+    }
+
+    /// The swatch's value tells No fill apart from a solid and from a gradient.
+    #[test]
+    fn the_fill_swatch_value_tells_no_fill_from_each_paint() {
+        let mut s = anicraft_engine::Session::default();
+        let solid = fill_value(Some(&s.style.fill_paint()));
+        s.execute("paint.set_fill", &json!({"type": "linear", "selection": false})).unwrap_or_else(|e| panic!("paint.set_fill: {e}"));
+        let gradient = fill_value(Some(&s.style.fill_paint()));
+        let none = fill_value(None);
+        assert!(none != solid && solid != gradient && none != gradient);
     }
 }

@@ -13,6 +13,7 @@ mod bench_stroke;
 pub mod control;
 mod error;
 pub mod mcp;
+pub mod signals;
 
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
@@ -21,7 +22,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anicraft_engine::access::{self, Roots};
-use anicraft_engine::{Session, commands, format};
+use anicraft_engine::{EngineError, Session, commands, format};
 use serde_json::{Value, json};
 
 use args::{
@@ -192,9 +193,10 @@ fn zero_based(frame: u32) -> u32 {
     frame.saturating_sub(1)
 }
 
-/// Whether two paths name the same existing file, through links and `.` and `..`.
+/// Whether two paths name the same existing file: through links, `.` and `..`, and (on Unix)
+/// hard links too, as the engine's export guard sees them.
 fn same_file(a: &Path, b: &Path) -> bool {
-    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    anicraft_engine::vfs::same_file(a, b)
 }
 
 /// RFC-0018 rule 1.6: an export never replaces the document it was made from.
@@ -229,11 +231,12 @@ fn automation_roots(read: &[PathBuf], write: &Path) -> Result<Arc<Roots>, CliErr
 /// Runs one command for an agent: inside `roots` when given (ADR 0124). When the command
 /// fails after a file was refused, the error is the refusal, which names the roots (a command
 /// that asked "is it there?" would otherwise say the file is missing).
-pub(crate) fn execute_in(roots: Option<&Arc<Roots>>, run: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+pub(crate) fn execute_in(roots: Option<&Arc<Roots>>, run: impl FnOnce() -> Result<Value, EngineError>) -> Result<Value, EngineError> {
     let Some(roots) = roots else { return run() };
     let _confined = access::confine(roots.clone());
     run().map_err(|e| match access::take_denial() {
-        Some(why) if !e.contains(&why) => why,
+        // A failed publish keeps its report: the refusal is named in the report's own messages.
+        Some(why) if e.report().is_none() && !e.to_string().contains(&why) => EngineError::State(why),
         _ => e,
     })
 }
@@ -250,9 +253,11 @@ pub fn open_session(src: Source<'_>) -> Result<Session, CliError> {
             Ok(s)
         }
         Source::File(p) => {
-            let doc = format::load(p).map_err(|source| CliError::Open { path: p.to_owned(), source })?;
+            // The fingerprint of the bytes read is the baseline a Save checks against.
+            let (doc, fingerprint) = format::load_fingerprinted(p).map_err(|source| CliError::Open { path: p.to_owned(), source })?;
             let mut s = Session::new(doc);
             s.path = Some(p.to_owned());
+            s.set_disk_fingerprint(fingerprint);
             Ok(s)
         }
     }
@@ -272,6 +277,17 @@ fn session(plugins: &Plugins, src: Source<'_>, err: &mut dyn Write) -> Result<Se
 
 fn exec(s: &mut Session, id: &str, params: &Value) -> Result<Value, CliError> {
     s.execute(id, params).map_err(|source| CliError::Command { id: id.to_owned(), source })
+}
+
+/// [`exec`], and when the command failed with a publish report, that report is written to `out`
+/// first: the files it did write, and each format's outcome, stay visible to the caller.
+fn exec_reporting(s: &mut Session, id: &str, params: &Value, out: &mut dyn Write) -> Result<Value, CliError> {
+    s.execute(id, params).map_err(|source| {
+        if let Some(report) = source.report() {
+            outln!(out, "{report}");
+        }
+        CliError::Command { id: id.to_owned(), source }
+    })
 }
 
 /// `file.save` to `path`.
@@ -438,7 +454,7 @@ fn run_script(a: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(
         let n = i + 1;
         let id = step.get("cmd").and_then(Value::as_str).ok_or(CliError::MissingCmd { step: n })?;
         let params = step.get("params").cloned().unwrap_or_else(|| json!({}));
-        results.push(exec(&mut s, id, &params).map_err(|e| CliError::Step { step: n, source: Box::new(e) })?);
+        results.push(exec_reporting(&mut s, id, &params, out).map_err(|e| CliError::Step { step: n, source: Box::new(e) })?);
     }
     if let Some(path) = &a.save {
         save(&mut s, path)?;
@@ -450,7 +466,7 @@ fn run_script(a: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(
 fn exec_command(a: &ExecArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     check_save(a.file.as_deref(), a.save.as_deref(), a.in_place)?;
     let mut s = session(&a.plugins, pick(a.file.as_deref(), a.sample), err)?;
-    let v = exec(&mut s, &a.command, &a.params)?;
+    let v = exec_reporting(&mut s, &a.command, &a.params, out)?;
     if let Some(path) = &a.save {
         save(&mut s, path)?;
     }
@@ -585,7 +601,7 @@ fn bench_autosave(doc: &anicraft_doc::Document) -> Value {
     let dir = std::env::temp_dir().join(format!("anicraft-bench-recovery-{}", std::process::id()));
     let Ok(mut saver) = SessionLock::acquire(&dir).and_then(Autosaver::start) else { return json!({"error": "no scratch folder"}) };
     let t = Instant::now();
-    saver.write(doc.clone(), None);
+    saver.write(doc.clone(), None, None);
     let ui_us = t.elapsed().as_secs_f64() * 1e6;
     let mut out = json!({"error": "timed out"});
     while t.elapsed().as_secs() < 120 {
@@ -788,11 +804,15 @@ pub fn handle_request_in(s: &mut Session, roots: Option<&Arc<Roots>>, line: &str
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
     let result = match cmd {
         "commands" => Ok(Value::Array(commands().iter().map(|c| c.to_json()).collect())),
-        _ => refuse_remote_ffmpeg(cmd, &params).and_then(|()| execute_in(roots, || s.execute(cmd, &params).map_err(|e| e.to_string()))),
+        _ => refuse_remote_ffmpeg(cmd, &params).map_err(EngineError::Param).and_then(|()| execute_in(roots, || s.execute(cmd, &params))),
     };
     match result {
         Ok(v) => json!({"id": id, "ok": true, "result": v, "revision": s.revision, "frame": s.frame}),
-        Err(e) => json!({"id": id, "ok": false, "error": e}),
+        // A failed publish carries its report, so the caller has each format's files and outcome.
+        Err(e) => match e.report() {
+            Some(report) => json!({"id": id, "ok": false, "error": e.to_string(), "report": report, "revision": s.revision, "frame": s.frame}),
+            None => json!({"id": id, "ok": false, "error": e.to_string()}),
+        },
     }
 }
 
